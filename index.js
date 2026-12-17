@@ -112,12 +112,39 @@ function utf8Length(text) {
 }
 
 function engineMethod(env, name) {
+  if (env === null || env.isNull())
+    throw new Error('No ArkTS environment is available yet');
+
+  // Prefer a real export: it is exact, while a vtable entry can only be
+  // identified through symbol metadata.
+  const exported = napi.findExportByName(name);
+  if (exported !== null) return exported;
+
   const table = env.readPointer();
-  for (let slot = 0; slot < 128; slot++) {
+  if (table.isNull())
+    throw new Error('ArkTS environment carries no vtable');
+
+  const seen = [];
+  for (let slot = 0; slot < 256; slot++) {
     const address = table.add(slot * Process.pointerSize).readPointer();
-    if (DebugSymbol.fromAddress(address).name === name) return address;
+    if (address.isNull()) continue;
+
+    // DebugSymbol reports the nearest preceding symbol, not an exact one, so
+    // an address must also be that symbol's own start before it is trusted.
+    const symbol = DebugSymbol.fromAddress(address);
+    if (symbol.name === name && symbol.address !== null &&
+        symbol.address.equals(address))
+      return address;
+
+    if (symbol.name !== null && symbol.name.startsWith('_ZN') &&
+        symbol.name.indexOf('ArkNativeEngine') !== -1)
+      seen.push(slot + ':' + symbol.name.substring(
+        symbol.name.indexOf('ArkNativeEngine') + 15));
   }
-  throw new Error(`Unsupported ArkNativeEngine method: ${name}`);
+
+  throw new Error(`Unsupported ArkNativeEngine method: ${name}` +
+    (seen.length === 0 ? '; the vtable exposes no ArkNativeEngine symbols'
+                       : `; available: ${seen.slice(0, 8).join(', ')}`));
 }
 
 function vmFromEnv(env) {
