@@ -111,14 +111,23 @@ function utf8Length(text) {
   return length;
 }
 
+// Symbol resolution is expensive and must not run on every dispatch: the
+// ArkTS thread would stall long enough for the system to kill the app.
+const resolvedEngineMethods = new Map();
+
 function engineMethod(env, name) {
+  const cached = resolvedEngineMethods.get(name);
+  if (cached !== undefined) return cached;
   if (env === null || env.isNull())
     throw new Error('No ArkTS environment is available yet');
 
   // Prefer a real export: it is exact, while a vtable entry can only be
   // identified through symbol metadata.
   const exported = napi.findExportByName(name);
-  if (exported !== null) return exported;
+  if (exported !== null) {
+    resolvedEngineMethods.set(name, exported);
+    return exported;
+  }
 
   const table = env.readPointer();
   if (table.isNull())
@@ -133,8 +142,10 @@ function engineMethod(env, name) {
     // an address must also be that symbol's own start before it is trusted.
     const symbol = DebugSymbol.fromAddress(address);
     if (symbol.name === name && symbol.address !== null &&
-        symbol.address.equals(address))
+        symbol.address.equals(address)) {
+      resolvedEngineMethods.set(name, address);
       return address;
+    }
 
     if (symbol.name !== null && symbol.name.startsWith('_ZN') &&
         symbol.name.indexOf('ArkNativeEngine') !== -1)
@@ -147,11 +158,18 @@ function engineMethod(env, name) {
                        : `; available: ${seen.slice(0, 8).join(', ')}`));
 }
 
+const resolvedVms = new Map();
+
 function vmFromEnv(env) {
+  const key = env.toString();
+  const cached = resolvedVms.get(key);
+  if (cached !== undefined) return cached;
+
   const address = engineMethod(env,
     '_ZNK15ArkNativeEngine17GetEcmaVmCriticalEv');
   const vm = new NativeFunction(address, 'pointer', ['pointer'])(env);
   if (!getEnv(vm).equals(env)) throw new Error('VM and env disagree');
+  resolvedVms.set(key, vm);
   return vm;
 }
 
