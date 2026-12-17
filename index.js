@@ -17,6 +17,10 @@ const getProperty = n('napi_get_named_property', 'int',
   ['pointer', 'pointer', 'pointer', 'pointer']);
 const setProperty = n('napi_set_named_property', 'int',
   ['pointer', 'pointer', 'pointer', 'pointer']);
+const hasOwnProperty = n('napi_has_own_property', 'int',
+  ['pointer', 'pointer', 'pointer', 'pointer']);
+const deleteProperty = n('napi_delete_property', 'int',
+  ['pointer', 'pointer', 'pointer', 'pointer']);
 const getPropertyNames = n('napi_get_property_names', 'int',
   ['pointer', 'pointer', 'pointer']);
 const getAllPropertyNames = n('napi_get_all_property_names', 'int',
@@ -112,14 +116,61 @@ function utf8Length(text) {
 }
 
 const resolvedEngineMethods = new Map();
+const VM_GETTER_NAMES = [
+  '_ZNK15ArkNativeEngine17GetEcmaVmCriticalEv',
+  '_ZNK15ArkNativeEngine9GetEcmaVmEv'
+];
 
-function engineMethod(env, name) {
+// A runtime may export a method, expose it only through the environment
+// vtable, or expose a differently named variant across builds. Try the known
+// exports first, then fall back to an exact vtable entry, and cache whatever
+// wins so dispatch never repeats the search.
+function resolveEngineMethod(env, name) {
   const cached = resolvedEngineMethods.get(name);
   if (cached !== undefined) return cached;
+
   const exported = napi.findExportByName(name);
-  if (exported === null) throw new Error(`Unsupported Ark runtime: ${name}`);
-  resolvedEngineMethods.set(name, exported);
-  return exported;
+  if (exported !== null) {
+    resolvedEngineMethods.set(name, exported);
+    return exported;
+  }
+
+  if (env === null || env.isNull()) return null;
+  const table = env.readPointer();
+  if (table.isNull()) return null;
+
+  const seen = [];
+  for (let slot = 0; slot < 256; slot++) {
+    const address = table.add(slot * Process.pointerSize).readPointer();
+    if (address.isNull()) continue;
+
+    // DebugSymbol reports the nearest preceding symbol, so the address must
+    // also be that symbol's own start before it can be trusted.
+    const symbol = DebugSymbol.fromAddress(address);
+    if (symbol.name === name && symbol.address !== null &&
+        symbol.address.equals(address)) {
+      resolvedEngineMethods.set(name, address);
+      return address;
+    }
+    if (symbol.name !== null && symbol.name.startsWith('_ZN') &&
+        symbol.name.indexOf('ArkNativeEngine') !== -1)
+      seen.push(slot + ':' + symbol.name.substring(
+        symbol.name.indexOf('ArkNativeEngine') + 15));
+  }
+
+  resolvedEngineMethods.set(name, null);
+  resolvedEngineMethods.set(name + '#seen', seen);
+  return null;
+}
+
+function engineMethod(env, names) {
+  for (const name of names) {
+    const address = resolveEngineMethod(env, name);
+    if (address !== null) return address;
+  }
+  const seen = resolvedEngineMethods.get(names[0] + '#seen') || [];
+  throw new Error(`Unsupported Ark runtime: ${names.join(' / ')}` +
+    (seen.length === 0 ? '' : `; available: ${seen.slice(0, 8).join(', ')}`));
 }
 
 const resolvedVms = new Map();
@@ -129,8 +180,7 @@ function vmFromEnv(env) {
   const cached = resolvedVms.get(key);
   if (cached !== undefined) return cached;
 
-  const address = engineMethod(env,
-    '_ZNK15ArkNativeEngine17GetEcmaVmCriticalEv');
+  const address = engineMethod(env, VM_GETTER_NAMES);
   const vm = new NativeFunction(address, 'pointer', ['pointer'])(env);
   if (!getEnv(vm).equals(env)) throw new Error('VM and env disagree');
   resolvedVms.set(key, vm);
@@ -308,6 +358,13 @@ function context(env, vm, threadId) {
   return {
     env, vm, threadId,
 
+    module(moduleInfo, path) {
+      const namespace = out(slot => loadModule(env,
+        Memory.allocUtf8String(path), Memory.allocUtf8String(moduleInfo), slot),
+      `load module ${path}`);
+      return new ArkReference(env, namespace);
+    },
+
     use(moduleInfo, path, name) {
       const namespace = out(slot => loadModule(env,
         Memory.allocUtf8String(path), Memory.allocUtf8String(moduleInfo), slot),
@@ -382,9 +439,33 @@ function context(env, vm, threadId) {
         `set property ${name}`);
     },
 
+    hasOwn(receiver, name) {
+      // napi_has_own_property reports inherited members on this runtime
+      // (Object.prototype.toString counts as own), so it cannot separate an
+      // instance property from a prototype method. Enumerate the own
+      // enumerable names instead, which is what a hook shadows.
+      const value = toValue(env, receiver);
+      const list = out(slot => getPropertyNames(env, value, slot), 'own names');
+      const length = Memory.alloc(4);
+      check(getArrayLength(env, list, length), 'own name count');
+      for (let i = 0; i < length.readU32(); i++) {
+        const entry = out(slot => getElement(env, list, i, slot), 'own name');
+        if (fromValue(env, entry) === name) return true;
+      }
+      return false;
+    },
+
+    delete(receiver, name) {
+      const result = Memory.alloc(1);
+      check(deleteProperty(env, toValue(env, receiver), toValue(env, name), result),
+        `delete property ${name}`);
+      return result.readU8() !== 0;
+    },
+
     hook(receiver, name, replacement) {
       const target = new ArkReference(env, toValue(env, receiver));
       const original = new ArkReference(env, property(receiver, name));
+      const wasOwn = this.hasOwn(receiver, name);
       const key = Memory.allocUtf8String(name);
 
       const callback = new NativeCallback((callEnv, info) => {
@@ -437,7 +518,10 @@ function context(env, vm, threadId) {
 
       const hook = {
         restore() {
-          return Ark.perform(ark => ark.set(target, name, original))
+          return Ark.perform(ark => {
+            if (wasOwn) ark.set(target, name, original);
+            else ark.delete(target, name);
+          })
             .then(() => Promise.all([target.release(), original.release()]))
             .then(() => hooks.delete(hook));
         },
