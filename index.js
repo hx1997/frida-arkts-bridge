@@ -111,51 +111,15 @@ function utf8Length(text) {
   return length;
 }
 
-// Symbol resolution is expensive and must not run on every dispatch: the
-// ArkTS thread would stall long enough for the system to kill the app.
 const resolvedEngineMethods = new Map();
 
 function engineMethod(env, name) {
   const cached = resolvedEngineMethods.get(name);
   if (cached !== undefined) return cached;
-  if (env === null || env.isNull())
-    throw new Error('No ArkTS environment is available yet');
-
-  // Prefer a real export: it is exact, while a vtable entry can only be
-  // identified through symbol metadata.
   const exported = napi.findExportByName(name);
-  if (exported !== null) {
-    resolvedEngineMethods.set(name, exported);
-    return exported;
-  }
-
-  const table = env.readPointer();
-  if (table.isNull())
-    throw new Error('ArkTS environment carries no vtable');
-
-  const seen = [];
-  for (let slot = 0; slot < 256; slot++) {
-    const address = table.add(slot * Process.pointerSize).readPointer();
-    if (address.isNull()) continue;
-
-    // DebugSymbol reports the nearest preceding symbol, not an exact one, so
-    // an address must also be that symbol's own start before it is trusted.
-    const symbol = DebugSymbol.fromAddress(address);
-    if (symbol.name === name && symbol.address !== null &&
-        symbol.address.equals(address)) {
-      resolvedEngineMethods.set(name, address);
-      return address;
-    }
-
-    if (symbol.name !== null && symbol.name.startsWith('_ZN') &&
-        symbol.name.indexOf('ArkNativeEngine') !== -1)
-      seen.push(slot + ':' + symbol.name.substring(
-        symbol.name.indexOf('ArkNativeEngine') + 15));
-  }
-
-  throw new Error(`Unsupported ArkNativeEngine method: ${name}` +
-    (seen.length === 0 ? '; the vtable exposes no ArkNativeEngine symbols'
-                       : `; available: ${seen.slice(0, 8).join(', ')}`));
+  if (exported === null) throw new Error(`Unsupported Ark runtime: ${name}`);
+  resolvedEngineMethods.set(name, exported);
+  return exported;
 }
 
 const resolvedVms = new Map();
