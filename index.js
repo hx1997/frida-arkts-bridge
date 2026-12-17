@@ -121,56 +121,17 @@ const VM_GETTER_NAMES = [
   '_ZNK15ArkNativeEngine9GetEcmaVmEv'
 ];
 
-// A runtime may export a method, expose it only through the environment
-// vtable, or expose a differently named variant across builds. Try the known
-// exports first, then fall back to an exact vtable entry, and cache whatever
-// wins so dispatch never repeats the search.
-function resolveEngineMethod(env, name) {
-  const cached = resolvedEngineMethods.get(name);
-  if (cached !== undefined) return cached;
-
-  const exported = napi.findExportByName(name);
-  if (exported !== null) {
-    resolvedEngineMethods.set(name, exported);
-    return exported;
-  }
-
-  if (env === null || env.isNull()) return null;
-  const table = env.readPointer();
-  if (table.isNull()) return null;
-
-  const seen = [];
-  for (let slot = 0; slot < 256; slot++) {
-    const address = table.add(slot * Process.pointerSize).readPointer();
-    if (address.isNull()) continue;
-
-    // DebugSymbol reports the nearest preceding symbol, so the address must
-    // also be that symbol's own start before it can be trusted.
-    const symbol = DebugSymbol.fromAddress(address);
-    if (symbol.name === name && symbol.address !== null &&
-        symbol.address.equals(address)) {
+function engineMethod(names) {
+  for (const name of names) {
+    const cached = resolvedEngineMethods.get(name);
+    if (cached !== undefined) return cached;
+    const address = napi.findExportByName(name);
+    if (address !== null) {
       resolvedEngineMethods.set(name, address);
       return address;
     }
-    if (symbol.name !== null && symbol.name.startsWith('_ZN') &&
-        symbol.name.indexOf('ArkNativeEngine') !== -1)
-      seen.push(slot + ':' + symbol.name.substring(
-        symbol.name.indexOf('ArkNativeEngine') + 15));
   }
-
-  resolvedEngineMethods.set(name, null);
-  resolvedEngineMethods.set(name + '#seen', seen);
-  return null;
-}
-
-function engineMethod(env, names) {
-  for (const name of names) {
-    const address = resolveEngineMethod(env, name);
-    if (address !== null) return address;
-  }
-  const seen = resolvedEngineMethods.get(names[0] + '#seen') || [];
-  throw new Error(`Unsupported Ark runtime: ${names.join(' / ')}` +
-    (seen.length === 0 ? '' : `; available: ${seen.slice(0, 8).join(', ')}`));
+  throw new Error(`Unsupported Ark runtime: ${names.join(' / ')}`);
 }
 
 const resolvedVms = new Map();
@@ -180,7 +141,7 @@ function vmFromEnv(env) {
   const cached = resolvedVms.get(key);
   if (cached !== undefined) return cached;
 
-  const address = engineMethod(env, VM_GETTER_NAMES);
+  const address = engineMethod(VM_GETTER_NAMES);
   const vm = new NativeFunction(address, 'pointer', ['pointer'])(env);
   if (!getEnv(vm).equals(env)) throw new Error('VM and env disagree');
   resolvedVms.set(key, vm);
@@ -233,13 +194,24 @@ function startLoop(env) {
 
 function seed() {
   if (seedListener !== null) return;
+  let seeded = false;
   seedListener = Interceptor.attach(napi.getExportByName('napi_get_cb_info'), {
     onEnter(args) {
-      seedListener.detach();
-      seedListener = null;
+      if (seeded) return;
+      seeded = true;
       const env = args[0];
       startLoop(env);
       run(env, this.threadId);
+
+      // Detaching from inside the callback that is currently executing can
+      // leave the patched function unusable for later calls, so let this one
+      // return first and drop the listener from the script thread.
+      setTimeout(() => {
+        if (seedListener !== null) {
+          seedListener.detach();
+          seedListener = null;
+        }
+      }, 0);
     }
   });
 }
@@ -554,10 +526,14 @@ globalThis.Ark = {
         if (hooks.size !== 0) throw new Error('Restore hooks before disposing');
         disposed = true;
         closeCallback = new NativeCallback(() => {
-          loopHandle = null;
-          asyncCallback = null;
-          closeCallback = null;
-          resolve();
+          // Keep the native callback alive until it has returned. The caller
+          // may unload this script as soon as the promise resolves.
+          setTimeout(() => {
+            loopHandle = null;
+            asyncCallback = null;
+            closeCallback = null;
+            resolve();
+          }, 0);
         }, 'void', ['pointer']);
         asyncClose(loopHandle, closeCallback);
       }).catch(reject);
