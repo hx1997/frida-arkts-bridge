@@ -433,6 +433,60 @@ function context(env, vm, threadId) {
     return methods;
   }
 
+  // JSFunction keeps its Method pointer and a cached code entry side by side,
+  // and both mirror the same entry. Cached references dispatch through exactly
+  // these slots, so rewriting them redirects calls that never look the property
+  // up again. A napi function fills the same object layout, so its state can be
+  // transplanted onto the target and copied back for restore.
+  const functionLayouts = new Map();
+  const hookedObjects = new Set();
+  const FUNCTION_COPY_SIZE = 80;
+
+  function functionLayout(handle) {
+    const object = handle.readPointer();
+    const cached = functionLayouts.get(object.toString());
+    if (cached !== undefined) return cached;
+
+    for (const methodOffset of [24, 32, 16, 40, 48]) {
+      let method;
+      let entry;
+      let methodEntry;
+      try {
+        method = object.add(methodOffset).readPointer();
+        entry = object.add(methodOffset + Process.pointerSize).readPointer();
+        if (method.isNull() || !method.and(7).equals(ptr(0))) continue;
+        methodEntry = method.add(32).readPointer();
+      } catch (error) {
+        continue;
+      }
+      // Both sides hold one code entry; that invariant holds on every version
+      // no matter where the fields sit.
+      if (!methodEntry.equals(entry)) continue;
+      const layout = { object, methodOffset };
+      functionLayouts.set(object.toString(), layout);
+      return layout;
+    }
+    throw new Error('Unable to locate the JSFunction method slots');
+  }
+
+  function snapshotWords(source, size) {
+    const words = [];
+    for (let offset = 0; offset < size; offset += Process.pointerSize) {
+      words.push(source.add(offset).readPointer());
+    }
+    return words;
+  }
+
+  function restoreWords(destination, words) {
+    words.forEach((word, index) => {
+      destination.add(index * Process.pointerSize).writePointer(word);
+    });
+  }
+
+  function copyWords(destination, source) {
+    restoreWords(destination, snapshotWords(source, FUNCTION_COPY_SIZE));
+  }
+
   return {
     env, vm, threadId,
 
@@ -500,6 +554,13 @@ function context(env, vm, threadId) {
       return fromValue(env, result);
     },
 
+    invoke(fn, receiver, ...args) {
+      const values = argumentsArray(env, args);
+      const result = out(slot => callFunction(env, toValue(env, receiver),
+        toValue(env, fn), args.length, values, slot), 'invoke function');
+      return fromValue(env, result);
+    },
+
     set(receiver, name, value) {
       const key = Memory.allocUtf8String(name);
       check(setProperty(env, toValue(env, receiver), key, toValue(env, value)),
@@ -531,9 +592,16 @@ function context(env, vm, threadId) {
 
     hook(receiver, name, replacement) {
       const target = new ArkReference(env, toValue(env, receiver));
-      const original = new ArkReference(env, property(receiver, name));
+      const originalValue = property(receiver, name);
+      const original = new ArkReference(env, originalValue);
       const wasOwn = this.hasOwn(receiver, name);
       const key = Memory.allocUtf8String(name);
+      const layout = functionLayout(toValue(env, originalValue));
+      if (hookedObjects.has(layout.object.toString())) {
+        throw new Error(`${name} is already hooked`);
+      }
+      hookedObjects.add(layout.object.toString());
+      const originalWords = snapshotWords(layout.object, FUNCTION_COPY_SIZE);
 
       const callback = new NativeCallback((callEnv, info) => {
         try {
@@ -555,11 +623,15 @@ function context(env, vm, threadId) {
           }
           const args = rawArgs.map(value => fromValue(callEnv, value));
           const self = thisArg.readPointer();
+          // The clone holds the original state under a separate object, so
+          // calling it never disturbs the object that is being called.
           const callOriginal = (...newArgs) => {
             const actual = newArgs.length === 0 ? rawArgs : newArgs;
-            const values = argumentsArray(callEnv, actual);
+            const values = actual.length === 0
+              ? Memory.alloc(Process.pointerSize)
+              : argumentsArray(callEnv, actual);
             const result = out(slot => callFunction(callEnv, self,
-              original.value(callEnv), actual.length, values, slot),
+              clone.value(callEnv), actual.length, values, slot),
             `call original ${name}`);
             return fromValue(callEnv, result);
           };
@@ -583,13 +655,25 @@ function context(env, vm, threadId) {
       check(setProperty(env, target.value(env), key, functionValue),
         `hook ${name}`);
 
+      const cloneCallback = new NativeCallback((callEnv, info) => ptr(0),
+        'pointer', ['pointer', 'pointer']);
+      const cloneValue = out(slot => createFunction(env, key, utf8Length(name),
+        cloneCallback, ptr(0), slot), `create ${name} clone`);
+      restoreWords(toValue(env, cloneValue).readPointer(), originalWords);
+      const clone = new ArkReference(env, cloneValue);
+
+      copyWords(layout.object, toValue(env, functionValue).readPointer());
+
       const hook = {
         restore() {
           return Ark.perform(ark => {
+            restoreWords(layout.object, originalWords);
+            hookedObjects.delete(layout.object.toString());
             if (wasOwn) ark.set(target, name, original);
             else ark.delete(target, name);
           })
-            .then(() => Promise.all([target.release(), original.release()]))
+            .then(() => Promise.all([target.release(), original.release(),
+              clone.release()]))
             .then(() => hooks.delete(hook));
         },
         callback
