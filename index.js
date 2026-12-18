@@ -10,6 +10,9 @@ function api(module, name, result, args) {
 const n = (name, result, args) => api(napi, name, result, args);
 const openScope = n('napi_open_handle_scope', 'int', ['pointer', 'pointer']);
 const closeScope = n('napi_close_handle_scope', 'int', ['pointer', 'pointer']);
+const getGlobal = n('napi_get_global', 'int', ['pointer', 'pointer']);
+const strictEquals = n('napi_strict_equals', 'int',
+  ['pointer', 'pointer', 'pointer', 'pointer']);
 const getLoop = n('napi_get_uv_event_loop', 'int', ['pointer', 'pointer']);
 const loadModule = n('napi_load_module_with_info', 'int',
   ['pointer', 'pointer', 'pointer', 'pointer']);
@@ -75,20 +78,31 @@ const asyncClose = api(uv, 'uv_close', 'void', ['pointer', 'pointer']);
 
 function exceptionMessage(env) {
   if (env === null) return null;
-  try {
-    const slot = Memory.alloc(Process.pointerSize);
-    if (getAndClearException(env, slot) !== 0) return null;
-    const value = slot.readPointer();
-    if (value.isNull()) return null;
-    const text = fromValue(env, value);
-    if (typeof text === 'string') return text;
-    if (text === null || text === undefined) return null;
-    const described = out(result => getProperty(env, value,
-      Memory.allocUtf8String('message'), result), 'exception message');
-    return fromValue(env, described);
-  } catch (error) {
-    return null;
+  const slot = Memory.alloc(Process.pointerSize);
+  if (getAndClearException(env, slot) !== 0) return null;
+  let value = slot.readPointer();
+  if (value.isNull()) return null;
+
+  // Keep thrown objects in the current handle scope. Reading their message
+  // must not create a persistent reference or report a second exception.
+  const kind = Memory.alloc(4);
+  if (typeOf(env, value, kind) !== 0) return null;
+  if (kind.readS32() === 6 || kind.readS32() === 7) {
+    const status = getProperty(env, value, Memory.allocUtf8String('message'), slot);
+    if (status !== 0) {
+      if (status === 10) getAndClearException(env, slot);
+      return null;
+    }
+    value = slot.readPointer();
+    if (typeOf(env, value, kind) !== 0) return null;
   }
+  if (kind.readS32() !== 4) return null;
+
+  if (readString(env, value, ptr(0), 0, slot) !== 0) return null;
+  const size = slot.readU64().toNumber();
+  const bytes = Memory.alloc(size + 1);
+  if (readString(env, value, bytes, size + 1, slot) !== 0) return null;
+  return bytes.readUtf8String();
 }
 
 function check(status, action) {
@@ -184,12 +198,27 @@ function run(env, threadId) {
   }
 }
 
+function rejectPending(error) {
+  for (const task of pending.splice(0)) task.reject(error);
+}
+
+function dispatch(env, threadId) {
+  try {
+    run(env, threadId);
+  } catch (error) {
+    rejectPending(error);
+  }
+}
+
 function startLoop(env) {
+  vmFromEnv(env);
   const loop = out(slot => getLoop(env, slot), 'get UV loop');
-  loopHandle = Memory.alloc(asyncSize(1)); // UV_ASYNC is handle type 1.
-  asyncCallback = new NativeCallback(() => run(activeEnv, Process.getCurrentThreadId()),
+  const handle = Memory.alloc(asyncSize(1)); // UV_ASYNC is handle type 1.
+  const callback = new NativeCallback(() => dispatch(env, Process.getCurrentThreadId()),
     'void', ['pointer']);
-  check(asyncInit(loop, loopHandle, asyncCallback), 'initialize UV async');
+  check(asyncInit(loop, handle, callback), 'initialize UV async');
+  loopHandle = handle;
+  asyncCallback = callback;
 }
 
 function seed() {
@@ -200,18 +229,21 @@ function seed() {
       if (seeded) return;
       seeded = true;
       const env = args[0];
-      startLoop(env);
-      run(env, this.threadId);
-
-      // Detaching from inside the callback that is currently executing can
-      // leave the patched function unusable for later calls, so let this one
-      // return first and drop the listener from the script thread.
-      setTimeout(() => {
-        if (seedListener !== null) {
+      let error;
+      try {
+        startLoop(env);
+        dispatch(env, this.threadId);
+      } catch (cause) {
+        error = cause;
+      } finally {
+        // Detach after the intercepted call returns. On initialization
+        // failure, reject this batch once a new batch can attach a listener.
+        setTimeout(() => {
           seedListener.detach();
           seedListener = null;
-        }
-      }, 0);
+          if (error !== undefined) rejectPending(error);
+        }, 0);
+      }
     }
   });
 }
@@ -313,10 +345,16 @@ class ArkReference {
   }
 
   release() {
-    const ref = this.ref;
-    if (ref === null) return;
-    this.ref = null;
-    return Ark.perform(() => check(deleteReference(this.env, ref), 'release value'));
+    if (this.ref === null) return;
+    if (this.releasing !== undefined) return this.releasing;
+
+    this.releasing = Ark.perform(() => {
+      check(deleteReference(this.env, this.ref), 'release value');
+      this.ref = null;
+    }).finally(() => {
+      this.releasing = undefined;
+    });
+    return this.releasing;
   }
 }
 
@@ -325,6 +363,53 @@ function context(env, vm, threadId) {
     const key = Memory.allocUtf8String(name);
     return out(slot => getProperty(env, toValue(env, object), key, slot),
       `get property ${name}`);
+  }
+
+  function valueKind(value) {
+    const kind = Memory.alloc(4);
+    check(typeOf(env, value, kind), 'property value type');
+    return kind.readS32();
+  }
+
+  function callableNames(value, statics) {
+    if (statics && valueKind(value) !== 7) {
+      throw new TypeError('statics expects a constructor');
+    }
+    let holder = !statics && valueKind(value) === 7
+      ? property(value, 'prototype')
+      : value;
+
+    // These functions belong to the target ArkTS realm.
+    const global = out(slot => getGlobal(env, slot), 'get global object');
+    const object = property(global, 'Object');
+    const root = property(object, 'prototype');
+    const parentOf = property(object, 'getPrototypeOf');
+    const ownNames = property(object, 'getOwnPropertyNames');
+    const descriptorOf = property(object, 'getOwnPropertyDescriptor');
+    const invoke = (fn, ...args) => out(slot => callFunction(env, object, fn,
+      args.length, argumentsArray(env, args), slot), 'inspect properties');
+
+    const same = Memory.alloc(1);
+    const length = Memory.alloc(4);
+    const seen = new Set(['constructor']);
+    const methods = [];
+    while (valueKind(holder) !== 1) {
+      check(strictEquals(env, holder, root, same), 'compare prototype');
+      if (same.readU8() !== 0) break;
+      const names = invoke(ownNames, holder);
+      check(getArrayLength(env, names, length), 'method name count');
+      for (let i = 0; i < length.readU32(); i++) {
+        const key = out(slot => getElement(env, names, i, slot), 'method name');
+        const name = fromValue(env, key);
+        if (seen.has(name)) continue;
+        seen.add(name);
+        const descriptor = invoke(descriptorOf, holder, key);
+        if (valueKind(property(descriptor, 'value')) === 7) methods.push(name);
+      }
+      if (statics) break;
+      holder = invoke(parentOf, holder);
+    }
+    return methods;
   }
 
   return {
@@ -371,23 +456,12 @@ function context(env, vm, threadId) {
       return result;
     },
 
-    methods(type) {
-      const prototype = property(type, 'prototype');
-      const names = out(slot => getAllPropertyNames(env,
-        prototype, 0, 0, 1, slot), 'get method names');
-      const length = Memory.alloc(4);
-      check(getArrayLength(env, names, length), 'method name count');
-      const methods = [];
-      for (let i = 0; i < length.readU32(); i++) {
-        const name = fromValue(env,
-          out(slot => getElement(env, names, i, slot), 'method name'));
-        if (name === 'constructor') continue;
-        const method = property(prototype, name);
-        const kind = Memory.alloc(4);
-        check(typeOf(env, method, kind), 'method type');
-        if (kind.readS32() === 7) methods.push(name);
-      }
-      return [...new Set(methods)];
+    methods(object) {
+      return callableNames(toValue(env, object), false);
+    },
+
+    statics(type) {
+      return callableNames(toValue(env, type), true);
     },
 
     construct(type, ...args) {
@@ -512,9 +586,16 @@ globalThis.Ark = {
         reject(new Error('Ark bridge has been disposed'));
         return;
       }
-      pending.push({ callback, resolve, reject });
-      if (loopHandle === null) seed();
-      else if (!running) check(asyncSend(loopHandle), 'schedule ArkTS work');
+      const task = { callback, resolve, reject };
+      pending.push(task);
+      try {
+        if (loopHandle === null) seed();
+        else if (!running) check(asyncSend(loopHandle), 'schedule ArkTS work');
+      } catch (error) {
+        const index = pending.indexOf(task);
+        if (index !== -1) pending.splice(index, 1);
+        reject(error);
+      }
     });
   },
 
@@ -525,6 +606,7 @@ globalThis.Ark = {
       Ark.perform(() => {
         if (hooks.size !== 0) throw new Error('Restore hooks before disposing');
         disposed = true;
+        rejectPending(new Error('Ark bridge has been disposed'));
         closeCallback = new NativeCallback(() => {
           // Keep the native callback alive until it has returned. The caller
           // may unload this script as soon as the promise resolves.
