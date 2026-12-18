@@ -1,7 +1,28 @@
 // ArkTS bridge for Frida QuickJS. All NAPI work runs on the owning ArkTS loop.
-const napi = Process.getModuleByName('libace_napi.z.so');
-const ark = Process.getModuleByName('libark_jsruntime.so');
-const uv = Process.getModuleByName('libuv.so');
+// Frida's module list can miss libraries that the process loaded, and the
+// loader reports some of them under an unexpected name, so fall back to the
+// system library directories before giving up.
+function findModule(name) {
+  try {
+    return Process.getModuleByName(name);
+  } catch (error) {
+    const listed = Process.enumerateModules()
+      .find(candidate => candidate.name === name || candidate.path.indexOf('/' + name) !== -1);
+    if (listed !== undefined) return listed;
+    for (const directory of ['/system/lib64/platformsdk/', '/system/lib64/']) {
+      try {
+        return Module.load(directory + name);
+      } catch (ignored) {
+        // Try the next location.
+      }
+    }
+    throw error;
+  }
+}
+
+const napi = findModule('libace_napi.z.so');
+const ark = findModule('libark_jsruntime.so');
+const uv = findModule('libuv.so');
 
 function api(module, name, result, args) {
   return new NativeFunction(module.getExportByName(name), result, args);
