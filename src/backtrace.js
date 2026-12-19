@@ -7,7 +7,54 @@ const { fromValue } = require('./values');
 const RAW_FRAME = /#(\d+)\s+pc\s+([0-9a-fA-F]+)\s+(\S+)/g;
 const JS_FRAME = /#(\d+)\s+at\s+(.+?)\s+\((.+?):(\d+):(\d+)\)/g;
 
-function parseRaw(text) {
+const ASYNC_STACK_MODULES = ['libasync_stack.z.so', 'libasync_stack.so'];
+const UNWINDER_MODULES = ['libunwinder.z.so', 'libunwinder.so'];
+
+function findModule(names) {
+  for (const name of names) {
+    try {
+      return Process.getModuleByName(name);
+    } catch (error) {
+    }
+  }
+  return null;
+}
+
+// On arm64 a std::string return value is passed in x8, which NativeFunction
+// cannot set. This stub tail-calls the real function with x8 = result pointer:
+//   mov x8, x1 ; br x2
+let sretStub = null;
+function callFormatter(formatAddress, out, frames) {
+  if (Process.arch !== 'arm64') {
+    new NativeFunction(formatAddress, 'void', ['pointer', 'pointer'])(out, frames);
+    return;
+  }
+  if (sretStub === null) {
+    const code = Memory.alloc(64);
+    code.writeByteArray([0xE8, 0x03, 0x01, 0xAA, 0x40, 0x00, 0x1F, 0xD6]);
+    try {
+      Memory.protect(code, 64, 'rwx');
+    } catch (error) {
+      Memory.protect(code, 64, 'r-x');
+    }
+    sretStub = new NativeFunction(code, 'void',
+      ['pointer', 'pointer', 'pointer']);
+  }
+  sretStub(frames, out, formatAddress);
+}
+
+// libc++ string: long strings keep capacity at 0, size at 8, data at 16;
+// short strings keep size >> 1 at 0 and data at 1.
+function readStdString(buffer) {
+  const first = buffer.readU8();
+  if ((first & 1) !== 0) {
+    const size = buffer.add(8).readU64().toNumber();
+    return buffer.add(16).readPointer().readUtf8String(size);
+  }
+  return buffer.add(1).readUtf8String(first >> 1);
+}
+
+function parseFrames(text) {
   const frames = [];
   let match;
   RAW_FRAME.lastIndex = 0;
@@ -15,7 +62,7 @@ function parseRaw(text) {
     frames.push({
       index: Number(match[1]),
       pc: '0x' + match[2].toLowerCase(),
-      module: match[3]
+      module: match[3].replace(/\([0-9a-fA-F]+\)$/, '')
     });
   }
   if (frames.length !== 0) return frames;
@@ -45,24 +92,50 @@ function raw(env) {
   const stack = out(slot => bindings.getProperty(env, instance,
     Memory.allocUtf8String('stack'), slot), 'get Error.stack');
   const text = String(fromValue(env, stack));
-  return { mode: 'raw', text, frames: parseRaw(text) };
+  return { mode: 'raw', text, frames: parseFrames(text) };
 }
 
-function findModule(names) {
-  for (const name of names) {
-    try {
-      return Process.getModuleByName(name);
-    } catch (error) {
-    }
+// Crash-log style synchronous stack of the current thread.
+// Unwind the current thread in-process and let the library format its frames.
+// The fp-unwind variant only works on x86_64; on arm64 the frame-pointer walk
+// returns no frames while the default walk does.
+function unwindText() {
+  const module = findModule(UNWINDER_MODULES);
+  if (module === null) return '';
+  try {
+    const ctor = new NativeFunction(module.getExportByName(
+      '_ZN4OHOS9HiviewDFX8UnwinderC1Eb'), 'void', ['pointer', 'bool']);
+    const enableJsvm = new NativeFunction(module.getExportByName(
+      '_ZN4OHOS9HiviewDFX8Unwinder15EnableJsvmstackEb'), 'void', ['pointer', 'bool']);
+    const enableSymbols = new NativeFunction(module.getExportByName(
+      '_ZN4OHOS9HiviewDFX8Unwinder23EnableParseNativeSymbolEb'), 'void', ['pointer', 'bool']);
+    const unwindLocal = new NativeFunction(module.getExportByName(
+      '_ZN4OHOS9HiviewDFX8Unwinder11UnwindLocalEbbmmb'),
+      'bool', ['pointer', 'bool', 'bool', 'ulong', 'ulong', 'bool']);
+    const getFrames = new NativeFunction(module.getExportByName(
+      '_ZNK4OHOS9HiviewDFX8Unwinder9GetFramesEv'), 'pointer', ['pointer']);
+
+    const self = Memory.alloc(0x1000);
+    self.writeByteArray(new Uint8Array(0x1000));
+    ctor(self, 1);
+    enableJsvm(self, 1);
+    enableSymbols(self, 1);
+    const fpUnwind = Process.arch !== 'arm64';
+    if (!unwindLocal(self, 0, fpUnwind ? 1 : 0, 256, 1, 1)) return '';
+
+    const result = Memory.alloc(32);
+    result.writeByteArray(new Uint8Array(32));
+    callFormatter(module.getExportByName(
+      '_ZN4OHOS9HiviewDFX17DfxFrameFormatter12GetFramesStrERKNSt3__h6vectorINS0_8DfxFrameENS2_9allocatorIS4_EEEE'),
+      result, getFrames(self));
+    return readStdString(result);
+  } catch (error) {
+    return '';
   }
-  return null;
 }
 
-// The async stack table only has an entry when the current work was submitted
-// by a task that recorded its submitter stack id; otherwise it yields nothing
-// and the native backtrace is the best available source.
 function asyncPcs() {
-  const module = findModule(['libasync_stack.z.so', 'libasync_stack.so']);
+  const module = findModule(ASYNC_STACK_MODULES);
   if (module === null) return null;
   let getIdName = null;
   for (const name of ['DfxGetSubmitterStackId', 'GetStackId']) {
@@ -96,7 +169,6 @@ function asyncPcs() {
     if (begin.isNull() || end.isNull()) return null;
     const count = end.sub(begin).toInt32() / Process.pointerSize;
     if (count <= 0 || count > 256) return null;
-
     const pcs = [];
     for (let i = 0; i < count; i++) {
       pcs.push(begin.add(i * Process.pointerSize).readPointer());
@@ -107,35 +179,112 @@ function asyncPcs() {
   }
 }
 
-function symbols() {
-  const async = asyncPcs();
-  const source = async === null ? 'native' : 'async';
-  const pcs = async === null ?
-    Thread.backtrace(null, Backtracer.FUZZY).slice(0, 64) : async;
-  const frames = pcs.map((pc, index) => {
-    const module = Process.findModuleByAddress(pc);
-    let symbol = null;
+function mallocOf(size) {
+  const libc = Process.enumerateModules().find(candidate =>
+    candidate.name.indexOf('ld-musl') === 0);
+  if (libc === undefined) return null;
+  return new NativeFunction(libc.getExportByName('malloc'), 'pointer', ['ulong'])(size);
+}
+
+// The async stack only exists when the current work was submitted by a task
+// that recorded a submitter stack id; extend the synchronous dump with it.
+function asyncText() {
+  const pcs = asyncPcs();
+  if (pcs === null) return '';
+  const module = findModule(UNWINDER_MODULES);
+  if (module !== null) {
     try {
-      symbol = DebugSymbol.fromAddress(pc);
+      const ctor = new NativeFunction(module.getExportByName(
+        '_ZN4OHOS9HiviewDFX8UnwinderC1Eb'), 'void', ['pointer', 'bool']);
+      const enableJsvm = new NativeFunction(module.getExportByName(
+        '_ZN4OHOS9HiviewDFX8Unwinder15EnableJsvmstackEb'), 'void', ['pointer', 'bool']);
+      const enableSymbols = new NativeFunction(module.getExportByName(
+        '_ZN4OHOS9HiviewDFX8Unwinder23EnableParseNativeSymbolEb'), 'void', ['pointer', 'bool']);
+      const getFramesByPcs = new NativeFunction(module.getExportByName(
+        '_ZN4OHOS9HiviewDFX8Unwinder14GetFramesByPcsERNSt3__h6vectorINS0_8DfxFrameENS2_9allocatorIS4_EEEENS3_ImNS5_ImEEEE'),
+        'void', ['pointer', 'pointer', 'pointer']);
+      const formatAddress = module.getExportByName(
+        '_ZN4OHOS9HiviewDFX17DfxFrameFormatter12GetFramesStrERKNSt3__h6vectorINS0_8DfxFrameENS2_9allocatorIS4_EEEE');
+
+      const self = Memory.alloc(0x1000);
+      self.writeByteArray(new Uint8Array(0x1000));
+      ctor(self, 1);
+      enableJsvm(self, 1);
+      enableSymbols(self, 1);
+
+      const array = mallocOf(pcs.length * Process.pointerSize);
+      if (array === null) return '';
+      pcs.forEach((pc, index) => array.add(index * Process.pointerSize).writePointer(pc));
+      const vector = Memory.alloc(24);
+      vector.writePointer(array);
+      vector.add(8).writePointer(array.add(pcs.length * Process.pointerSize));
+      vector.add(16).writePointer(array.add(pcs.length * Process.pointerSize));
+
+      const frames = Memory.alloc(24);
+      frames.writeByteArray(new Uint8Array(24));
+      getFramesByPcs(self, frames, vector);
+
+      const result = Memory.alloc(32);
+      result.writeByteArray(new Uint8Array(32));
+      callFormatter(formatAddress, result, frames);
+      return readStdString(result);
     } catch (error) {
-      symbol = null;
     }
-    return {
-      index,
-      pc: pc.toString(),
-      module: module === null ? null : module.name,
-      offset: module === null ? null : pc.sub(module.base).toString(),
-      symbol: symbol === null || symbol.name === null ? null : symbol.name,
-      symbolOffset: symbol === null ? null : symbol.offset
-    };
-  });
-  const text = frames.map(frame => {
-    const location = frame.module === null ? '[unknown]' :
-      `${frame.module}+${frame.offset}`;
-    return `#${String(frame.index).padStart(2, '0')} ${frame.pc} ${location}` +
-      (frame.symbol === null ? '' : ` ${frame.symbol}`);
+  }
+
+  return pcs.map((pc, index) => {
+    const owner = Process.findModuleByAddress(pc);
+    return `#${String(index).padStart(2, '0')} pc ${pc.toString()}` +
+      (owner === null ? '' : ` ${owner.name}+${pc.sub(owner.base).toString()}`);
   }).join('\n');
-  return { mode: 'symbols', source, text, frames };
+}
+
+function errorFrames(env) {
+  const pcs = [];
+  for (const frame of raw(env).frames) {
+    if (frame.pc === undefined || frame.module === undefined) continue;
+    const name = frame.module.substring(frame.module.lastIndexOf('/') + 1);
+    let module = null;
+    try {
+      module = Process.findModuleByName(name);
+    } catch (error) {
+      module = null;
+    }
+    if (module === null) continue;
+    pcs.push(module.base.add(parseInt(frame.pc, 16)));
+  }
+  return pcs;
+}
+
+function symbols(env) {
+  let sync = unwindText();
+  let source = 'unwinder';
+  let text = sync;
+  const lines = sync.trim().split('\n');
+  const last = lines[lines.length - 1] || '';
+  if (sync === '' || last.indexOf('/system/bin/appspawn') === -1) {
+    const extra = asyncText();
+    if (extra !== '') {
+      text = sync === '' ? extra : sync + '\n' + extra;
+      source = sync === '' ? 'async' : source + '+async';
+    }
+  }
+
+  if (text === '') {
+    try {
+      const pcs = errorFrames(env);
+      text = pcs.map((pc, index) => {
+        const module = Process.findModuleByAddress(pc);
+        return `#${String(index).padStart(2, '0')} pc ${pc.toString()}` +
+          (module === null ? '' : ` ${module.name}+${pc.sub(module.base).toString()}`);
+      }).join('\n');
+      source = 'error';
+    } catch (error) {
+      text = '';
+    }
+  }
+
+  return { mode: 'symbols', source, text, frames: parseFrames(text) };
 }
 
 module.exports = { raw, symbols };

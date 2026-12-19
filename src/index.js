@@ -60,7 +60,7 @@ function backtraceNow(options) {
   if (!scheduler.isMainThread()) {
     throw new Error('Ark.backtrace must be called on the ArkTS thread');
   }
-  return mode === 'raw' ? backtrace.raw(state.env) : backtrace.symbols();
+  return mode === 'raw' ? backtrace.raw(state.env) : backtrace.symbols(state.env);
 }
 
 const Ark = {

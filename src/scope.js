@@ -251,7 +251,7 @@ function context(env, vm, threadId) {
       if (mode !== 'raw' && mode !== 'symbols') {
         throw new TypeError("ark.backtrace expects mode 'raw' or 'symbols'");
       }
-      return mode === 'raw' ? backtrace.raw(env) : backtrace.symbols();
+      return mode === 'raw' ? backtrace.raw(env) : backtrace.symbols(env);
     },
 
     retain(value) {
