@@ -1,5 +1,9 @@
 # frida-arkts-bridge
 
+> 需要配合 [frida-hmos](https://github.com/hx1997/frida-hmos) 使用：frida-hmos 提供
+> HarmonyOS 上的 Frida 运行时（frida-server / Gadget），本项目在其之上提供 ArkTS
+> 运行时桥接。
+
 给 [Frida](https://frida.re) 用的 ArkTS（OpenHarmony / HarmonyOS）运行时桥接。纯 JavaScript，
 无客户端、无 RPC、无需在目标应用里预注册；把脚本加载进应用进程后，就能在 ArkTS 线程上：
 
