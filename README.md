@@ -64,18 +64,25 @@ Ark.perform((ark) => { /* ... */ });
 ## 快速开始
 
 ```js
-Ark.perform((ark) => {
-  // 1. 加载模块（moduleInfo 一般是 "<bundle>/<module>"）
-  const Model = ark.module('com.example/entry', 'entry/src/main/ets/pages/Model');
+Ark.perform(async (ark) => {
+  // 1. 先看运行时里有什么，不用猜 moduleInfo / path
+  console.log(ark.bundleName());      // 'com.example'
+  console.log(ark.modules());         // ['entry']
+  const records = ark.records('entry');
+  console.log(records);               // ['entry/src/main/ets/pages/Model', ...]
 
-  // 2. 取导出（类/函数/对象）
-  const Probe = ark.use(Model, 'Probe');   // 等价：ark.use('com.example/entry', '...', 'Probe')
+  // 2. 用发现到的模块名和 record 名加载模块
+  const Model = ark.module('entry',
+    records.find((name) => name.endsWith('/Model')));
 
-  // 3. 构造与调用
+  // 3. 取导出（类/函数/对象）
+  const Probe = ark.use(Model, 'Probe');
+
+  // 4. 构造与调用
   const probe = ark.construct(Probe, 5);
   console.log(ark.call(probe, 'add', 7)); // 12
 
-  // 4. 方法入口 hook：缓存引用也会被覆盖
+  // 5. 方法入口 hook：缓存引用也会被覆盖
   const cached = ark.property(probe, 'add');
   const hook = ark.hook(probe, 'add', (call) => {
     const original = call.callOriginal(call.args[0]);
@@ -83,8 +90,8 @@ Ark.perform((ark) => {
   });
   console.log(ark.invoke(cached, probe, 7)); // 1012
 
-  // 5. 恢复
-  hook.restore().then(() => console.log(ark.invoke(cached, probe, 7))); // 12
+  // 6. 恢复
+  await hook.restore();
 });
 ```
 
@@ -97,49 +104,48 @@ Ark.perform((ark) => {
 > [方舟运行时抽象模型速览](docs/arkts-model.md)。
 
 `ark.module(moduleInfo, path)` 的两个参数对应应用包里的两层命名，第一次使用时最容易卡在这里。
+现在可以先用接口从运行时直接查出来：
 
-两个参数都是字符串：`moduleInfo` 形如 `"com.example.myapp/entry"`，`path` 形如 `"entry/src/main/ets/pages/Model"`。
+```js
+Ark.perform((ark) => {
+  ark.bundleName();       // 当前 bundleName，例如 'com.h7.sideapp'
+  ark.moduleName();       // 当前模块名，例如 'entry'
+  ark.modules();          // 运行时已加载的模块名，例如 ['entry']
+  ark.records('entry');   // 该模块的全部 record 名，直接作为 path
+});
+```
 
-### moduleInfo：包名/模块名
+- **moduleInfo**：完整形式是 `"<bundleName>/<moduleName>"`；`ark.module` 也接受只写
+  `moduleName`，会自动补上当前 `bundleName`
+- **path**：直接用 `ark.records(moduleName)` 返回的字符串，例如
+  `entry/src/main/ets/pages/Model`
 
-- `bundleName`：应用包名，见工程的 `AppScope/app.json5`，例如 `com.example.myapp`
-- `moduleName`：HAP 模块名，见模块的 `module.json5` 里的 `name`，常见是 `entry`
-- 例：包名 `com.h7.sideapp` + 模块 `entry` → `"com.h7.sideapp/entry"`
+### 手工推导（接口不适用时）
 
-### path：模块内的源文件记录路径
+`moduleInfo`：
 
-等于该 `.ets/.ts` 源文件**相对工程根目录**的路径，去掉扩展名，并把模块目录名放在最前面：
+- `bundleName`：应用包名，见工程的 `AppScope/app.json5`
+- `moduleName`：HAP 模块名，见模块 `module.json5` 里的 `name`，常见是 `entry`
+
+`path` 等于源文件相对工程根目录的路径（去掉扩展名，模块目录名在最前）：
 
 | 源码文件 | path |
 | --- | --- |
 | `entry/src/main/ets/pages/Model.ets` | `entry/src/main/ets/pages/Model` |
-| `entry/src/main/ets/pages/Index.ets` | `entry/src/main/ets/pages/Index` |
 | `library/src/main/ets/utils/Format.ets`（HAR/HSP） | `library/src/main/ets/utils/Format` |
 
-入口 ability 这类记录有时以 HAP 内的布局命名，两种形式都值得先试：
+ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
+`entry/ets/entryability/EntryAbility` 或 `entry/src/main/ets/entryability/EntryAbility`。
 
-| 运行时日志里出现的 abc | 对应的 path |
-| --- | --- |
-| `.../entry/ets/entryability/EntryAbility.abc` | `entry/ets/entryability/EntryAbility` |
-| 同上（源码形式） | `entry/src/main/ets/entryability/EntryAbility` |
-
-### 不确定时怎么查
-
-1. **源码工程**：`bundleName` 取 `AppScope/app.json5`；`moduleName` 取模块 `module.json5` 的 `name`；
-   `path` 按上面的规则从源文件路径推。页面/普通模块先试 `entry/src/main/ets/...`，ability 再试 `entry/ets/...`。
-2. **已安装应用**：`hdc shell bm dump -n <bundleName>` 可确认包名与模块名；
-   HAP 内 `ets/` 下是编译后的 abc，记录名与源码路径对应。
-3. **运行时日志**：加载时 hilog 会打印实际执行的 abc，例如
-   `execute module buffer with secure memory: /data/storage/el1/bundle/entry/ets/entryability/EntryAbility.abc`，
-   把 `/data/storage/el1/bundle/` 前缀和 `.abc` 后缀去掉就是可用的 path。
-4. **看报错**：加载失败时 `ark.module` 会抛出 `load module <path>: ...` 的错误，里面带有实际尝试的路径，
-   据此调整大小写或前缀即可。
+已安装应用可以用 `hdc shell bm dump -n <bundleName>` 确认包名与模块名；
+加载失败时 `ark.module` 会抛出 `load module <path>: ...`，里面带有实际尝试的路径。
 
 ### 限制
 
 - 只能加载**当前应用**的模块；跨应用、系统内部模块不在 `ark.module` 的能力范围内。
-- 目前没有“列出应用全部模块/记录”的接口，调用方需要知道 `moduleInfo` 与 `path`；
-  知道模块后，用 `ark.names(namespace)` 可以枚举该模块的全部导出。
+- `ark.modules()` 只包含运行时**已经加载**的 pandafile；
+  `ark.records()` 需要运行时布局校验通过，失败会显式报错。
+- 知道模块后，用 `ark.names(namespace)` 可以枚举该模块的全部导出。
 
 ## API
 
@@ -172,7 +178,7 @@ Ark.perform((ark) => {
 | API | 说明 |
 | --- | --- |
 | `Ark.perform(fn)` | 在 ArkTS 线程上执行，回调收到 `ark` 作用域 |
-| `Ark.dispose()` | 关闭 uv handle 并拒绝未完成任务（需先 restore 所有 hook） |
+| `Ark.dispose()` | 释放调度句柄并拒绝未完成任务（需先 restore 所有 hook） |
 | `Ark.describe()` | 当前 env/vm/hook 计数的快照 |
 | `Ark.Reference` | 持久引用类型，跨回调传值用 |
 
