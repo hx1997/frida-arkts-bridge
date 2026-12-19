@@ -26,12 +26,8 @@ const MAX_ENTITY_ID = 64 * 1024 * 1024;
 // JSPandaFile layouts are identified by the offset of its description string,
 // which can be checked by string equality before any runtime call. The
 // numMethods / methodLiterals offsets are then verified against the real abc
-// file size, so an unknown build can never drive the runtime with a wrong
+// file mapping, so an unknown build can never drive the runtime with a wrong
 // method id.
-// Record enumeration touches the runtime with method ids, so it is limited to
-// builds whose behaviour has been verified. modules() stays available on every
-// build because it only reads memory after invariant checks.
-const VERIFIED_BUILDS = new Set([10596352, 10840984, 12091392, 12378112, 13484032]);
 
 const FILE_PROFILES = [
   { desc: 472, count: 456, literals: 464 }, // 7.0, and other builds with desc at 472
@@ -141,23 +137,28 @@ function getInstance() {
   return { lib, manager, map: findManagerMap(manager) };
 }
 
-function pandaFileSize(jspf) {
+// The abc file is mapped from disk, so its PANDA header gives the exact range
+// the method literal table has to live in.
+function pandaFileRange(jspf) {
   let file;
   try {
     file = jspf.readPointer();
   } catch (error) {
-    return 0;
+    return null;
   }
   for (let offset = 0; offset <= 0x100; offset += 8) {
     try {
       const base = file.add(offset).readPointer();
       if (base.isNull()) continue;
-      if (base.readU32() === 0x444e4150) return base.add(16).readU32();
+      if (base.readU32() === 0x444e4150) {
+        const size = base.add(16).readU32();
+        if (size !== 0) return { base, size };
+      }
     } catch (error) {
       // Not the mapped header.
     }
   }
-  return 0;
+  return null;
 }
 
 function readMethodId(literals, index) {
@@ -219,7 +220,10 @@ function discoverPandaFile(node, key, getRecordName) {
       if (literals.isNull() || !readable(literals)) continue;
       const range = Process.findRangeByAddress(literals);
       if (range === null || range.size < count * METHOD_LITERAL_SIZE) continue;
-      fileSize = pandaFileSize(jspf);
+      const pandaFile = pandaFileRange(jspf);
+      if (pandaFile === null) continue;
+      if (pandaFile.size < count * METHOD_LITERAL_SIZE) continue;
+      fileSize = pandaFile.size;
     } catch (error) {
       continue;
     }
@@ -232,13 +236,13 @@ function discoverPandaFile(node, key, getRecordName) {
         valid = false;
         break;
       }
-      if (id === 0 || (fileSize !== 0 && id >= fileSize)) {
+      if (id === 0 || id >= fileSize) {
         valid = false;
         break;
       }
     }
     if (!valid) continue;
-    if (recordNames(jspf, Math.min(count, 64), literals, getRecordName).length === 0) continue;
+    if (recordNames(jspf, Math.min(count, 64), literals, getRecordName).length < 2) continue;
     return { jspf, count, literals, names: recordNames(jspf, count, literals, getRecordName) };
   }
   return null;
@@ -324,9 +328,6 @@ function records(vm, moduleName) {
   if (typeof target !== 'string' || target.length === 0) return [];
   const suffix = `/${target}/ets/modules.abc`;
   const registry = getInstance();
-  if (!VERIFIED_BUILDS.has(registry.lib.size)) {
-    throw new Error(`Record enumeration is not verified on this runtime build (${registry.lib.size} bytes)`);
-  }
   const readName = (file, id) => callString(registry.lib, SYMBOLS.getRecordName,
     ['pointer', 'uint32'], file, id);
   let found = null;
@@ -337,6 +338,10 @@ function records(vm, moduleName) {
   });
   if (found === null) return [];
   const discovered = discoverPandaFile(found.node, found.key, readName);
+  if (discovered === null) {
+    throw new Error('Record enumeration is not supported on this runtime build ' +
+      '(layout invariants not met)');
+  }
   if (discovered === null) {
     throw new Error(`Unable to enumerate records of module ${target}`);
   }

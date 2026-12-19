@@ -216,7 +216,8 @@ Ark.perform((ark) => {
 - hook 基于对 JSFunction 对象前 80/72 字节的移植与恢复，只对经过函数入口的调用生效
 - `ark.modules()` 只能看到运行时**已经加载**的 pandafile（以及当前模块），
   未加载模块不在运行时里；完整模块列表需要 BMS/安装信息，不属于本桥接范围
-- `ark.records()` 会调用运行时内部函数，只对已验证的构建启用
-  （6.0 / 7.0 模拟器与 aarch64 真机实测通过）；
-  未知构建会显式抛 `Record enumeration is not verified on this runtime build`，
+- `ark.records()` 会调用运行时内部函数，调用前先用不变量验证 `JSPandaFile` 布局
+  （哈希表形状、描述串与键相等、abc 头大小、方法表范围、前 64 个 method id 能解析出
+  至少两个合法 record 名）；不满足时显式抛
+  `Record enumeration is not supported on this runtime build`，不会拿错误 id 调运行时，
   此时 `ark.modules()` 仍可用
