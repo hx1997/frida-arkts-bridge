@@ -270,7 +270,7 @@ function symbols(env) {
     }
   }
 
-  if (text === '') {
+  if (text === '' && env !== null && env !== undefined) {
     try {
       const pcs = errorFrames(env);
       text = pcs.map((pc, index) => {

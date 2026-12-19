@@ -54,13 +54,16 @@ function traceMode(options) {
 
 function backtraceNow(options) {
   const mode = traceMode(options);
+  if (mode === 'symbols') {
+    return backtrace.symbols(state.env);
+  }
   if (state.env === null || state.vm === null) {
     throw new Error('Ark bridge is not ready');
   }
   if (!scheduler.isMainThread()) {
     throw new Error('Ark.backtrace must be called on the ArkTS thread');
   }
-  return mode === 'raw' ? backtrace.raw(state.env) : backtrace.symbols(state.env);
+  return backtrace.raw(state.env);
 }
 
 const Ark = {
