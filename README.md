@@ -177,7 +177,9 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 
 | API | 说明 |
 | --- | --- |
-| `Ark.perform(fn)` | 在 ArkTS 线程上执行，回调收到 `ark` 作用域 |
+| `Ark.perform(fn)` | 在 ArkTS 线程上执行，回调收到 `ark` 作用域；返回 Promise |
+| `Ark.modules()` | 同步返回已加载模块名列表，REPL 可直接看到结果 |
+| `Ark.records(moduleName)` | 同步返回模块的 record 名列表，需显式指定模块 |
 | `Ark.dispose()` | 释放调度句柄并拒绝未完成任务（需先 restore 所有 hook） |
 | `Ark.describe()` | 当前 env/vm/hook 计数的快照 |
 | `Ark.Reference` | 持久引用类型，跨回调传值用 |

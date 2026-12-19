@@ -305,13 +305,15 @@ function modules(vm) {
     seen.add(match[1]);
     result.push(match[1]);
   });
-  try {
-    const current = currentModuleName(vm);
-    if (typeof current === 'string' && current.length !== 0 && !seen.has(current)) {
-      result.push(current);
+  if (vm !== undefined && vm !== null) {
+    try {
+      const current = currentModuleName(vm);
+      if (typeof current === 'string' && current.length !== 0 && !seen.has(current)) {
+        result.push(current);
+      }
+    } catch (error) {
+      // The current module name is a bonus, not a requirement.
     }
-  } catch (error) {
-    // The current module name is a bonus, not a requirement.
   }
   return result;
 }

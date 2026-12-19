@@ -26,13 +26,31 @@ state.contextFactory = createScope;
 
 const VERSION = '0.2.0';
 
+const enumerate = require("enumerate.js");
+
+// Synchronous lookups for interactive use. Both read runtime state directly and
+// never need the ArkTS thread, so a REPL shows the returned array itself instead
+// of a Promise. Anything that touches JS values still goes through Ark.perform.
+function modules() {
+  return enumerate.modules();
+}
+
+function records(moduleName) {
+  if (typeof moduleName !== 'string' || moduleName.length === 0) {
+    throw new Error('Ark.records requires a module name');
+  }
+  return enumerate.records(undefined, moduleName);
+}
+
 const Ark = {
   version: VERSION,
   perform: scheduler.perform,
   dispose: scheduler.dispose,
   describe: scheduler.describe,
   Reference: ArkReference,
-  runtime: 'arkts'
+  runtime: 'arkts',
+  modules,
+  records
 };
 
 globalThis.Ark = Ark;
@@ -1428,13 +1446,15 @@ function modules(vm) {
     seen.add(match[1]);
     result.push(match[1]);
   });
-  try {
-    const current = currentModuleName(vm);
-    if (typeof current === 'string' && current.length !== 0 && !seen.has(current)) {
-      result.push(current);
+  if (vm !== undefined && vm !== null) {
+    try {
+      const current = currentModuleName(vm);
+      if (typeof current === 'string' && current.length !== 0 && !seen.has(current)) {
+        result.push(current);
+      }
+    } catch (error) {
+      // The current module name is a bonus, not a requirement.
     }
-  } catch (error) {
-    // The current module name is a bonus, not a requirement.
   }
   return result;
 }
