@@ -1274,10 +1274,9 @@ function loadableName(name) {
   return name;
 }
 
-function recordNames(jspf, count, literals, getRecordName) {
+function recordNames(jspf, count, literals, readName) {
   const names = [];
   const seen = new Set();
-  const dest = Memory.alloc(64);
   for (let i = 0; i < Math.min(count, 20000); i++) {
     let id;
     try {
@@ -1287,8 +1286,7 @@ function recordNames(jspf, count, literals, getRecordName) {
     }
     if (id === 0 || id > MAX_ENTITY_ID) continue;
     try {
-      getRecordName(dest, jspf, id);
-      const name = loadableName(decodeString(dest));
+      const name = loadableName(readName(jspf, id));
       if (plausibleRecord(name) && !seen.has(name)) {
         seen.add(name);
         names.push(name);
@@ -1344,22 +1342,46 @@ function discoverPandaFile(node, key, getRecordName) {
   return null;
 }
 
+// Functions returning a libc++ string use an indirect return slot. On x86_64
+// that slot is the first argument; on AArch64 it is passed in x8, which Frida
+// cannot express directly, so a tiny trampoline moves it into place.
+function stringCaller(lib, symbol, argTypes) {
+  const target = getExport(lib, symbol);
+  const dest = Memory.alloc(64);
+  if (Process.arch === 'x86_64' || Process.arch === 'x64') {
+    const fn = new NativeFunction(target, 'pointer', ['pointer'].concat(argTypes));
+    return function (...args) {
+      fn(dest, ...args);
+      return decodeString(dest);
+    };
+  }
+  if (Process.arch === 'arm64') {
+    const stub = Memory.alloc(32);
+    Memory.patchCode(stub, 32, code => {
+      code.writeU32(0x58000088); // ldr x8, [pc, #16]  -> dest
+      code.add(4).writeU32(0x580000b0); // ldr x16, [pc, #20] -> target
+      code.add(8).writeU32(0xd61f0200); // br x16
+      code.add(12).writeU32(0xd503201f); // nop
+      code.add(16).writePointer(dest);
+      code.add(24).writePointer(target);
+    });
+    const fn = new NativeFunction(stub, 'pointer', argTypes);
+    return function (...args) {
+      fn(...args);
+      return decodeString(dest);
+    };
+  }
+  throw new Error(`String-returning runtime calls are not supported on ${Process.arch}`);
+}
+
 function currentBundleName(vm) {
   const lib = arkModule();
-  const getBundleName = new NativeFunction(getExport(lib, SYMBOLS.getBundleName),
-    'pointer', ['pointer', 'pointer']);
-  const buffer = Memory.alloc(64);
-  getBundleName(buffer, vm);
-  return decodeString(buffer);
+  return stringCaller(lib, SYMBOLS.getBundleName, ['pointer'])(vm);
 }
 
 function currentModuleName(vm) {
   const lib = arkModule();
-  const getModuleName = new NativeFunction(getExport(lib, SYMBOLS.getModuleName),
-    'pointer', ['pointer', 'pointer']);
-  const buffer = Memory.alloc(64);
-  getModuleName(buffer, vm);
-  return decodeString(buffer);
+  return stringCaller(lib, SYMBOLS.getModuleName, ['pointer'])(vm);
 }
 
 function modules(vm) {
@@ -1398,8 +1420,8 @@ function records(vm, moduleName) {
   if (!VERIFIED_BUILDS.has(registry.lib.size)) {
     throw new Error(`Record enumeration is not verified on this runtime build (${registry.lib.size} bytes)`);
   }
-  const getRecordName = new NativeFunction(getExport(registry.lib, SYMBOLS.getRecordName),
-    'pointer', ['pointer', 'pointer', 'uint32']);
+  const readName = stringCaller(registry.lib, SYMBOLS.getRecordName,
+    ['pointer', 'uint32']);
   let found = null;
   forEachNode(registry.map, (node, key) => {
     if (key.indexOf(suffix) === -1) return;
@@ -1407,7 +1429,7 @@ function records(vm, moduleName) {
     return false;
   });
   if (found === null) return [];
-  const discovered = discoverPandaFile(found.node, found.key, getRecordName);
+  const discovered = discoverPandaFile(found.node, found.key, readName);
   if (discovered === null) {
     throw new Error(`Unable to enumerate records of module ${target}`);
   }
