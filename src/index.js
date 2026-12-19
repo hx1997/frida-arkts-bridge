@@ -22,6 +22,7 @@ state.contextFactory = createScope;
 const VERSION = '0.2.0';
 
 const enumerate = require('./enumerate');
+const backtrace = require('./backtrace');
 
 // Synchronous lookups for interactive use. Both read runtime state directly and
 // never need the ArkTS thread, so a REPL shows the returned array itself instead
@@ -42,10 +43,31 @@ function retain(value) {
   throw new TypeError('Ark.retain expects an ArkTS reference');
 }
 
+function traceMode(options) {
+  const mode = typeof options === 'string' ? options :
+    (options && options.mode !== undefined ? options.mode : 'raw');
+  if (mode !== 'raw' && mode !== 'symbols') {
+    throw new TypeError("Ark.backtrace expects mode 'raw' or 'symbols'");
+  }
+  return mode;
+}
+
+function backtraceNow(options) {
+  const mode = traceMode(options);
+  if (state.env === null || state.vm === null) {
+    throw new Error('Ark bridge is not ready');
+  }
+  if (!scheduler.isMainThread()) {
+    throw new Error('Ark.backtrace must be called on the ArkTS thread');
+  }
+  return mode === 'raw' ? backtrace.raw(state.env) : backtrace.symbols();
+}
+
 const Ark = {
   version: VERSION,
   perform: scheduler.perform,
   performNow: scheduler.performNow,
+  backtrace: backtraceNow,
   isMainThread: scheduler.isMainThread,
   dispose: scheduler.dispose,
   describe: scheduler.describe,

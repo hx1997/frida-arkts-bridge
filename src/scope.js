@@ -9,6 +9,7 @@ const {
 const { functionLayout, snapshotWords, restoreWords, copyWords } = require('./layout');
 const deopt = require('./deopt');
 const enumerate = require('./enumerate');
+const backtrace = require('./backtrace');
 
 // Everything in this module runs on the ArkTS thread inside a handle scope.
 // The returned object is the `ark` scope handed to Ark.perform callbacks.
@@ -242,6 +243,15 @@ function context(env, vm, threadId) {
     cast(value) {
       return value instanceof ArkReference ? value :
         new ArkReference(env, toValue(env, value));
+    },
+
+    backtrace(options) {
+      const mode = typeof options === 'string' ? options :
+        (options && options.mode !== undefined ? options.mode : 'raw');
+      if (mode !== 'raw' && mode !== 'symbols') {
+        throw new TypeError("ark.backtrace expects mode 'raw' or 'symbols'");
+      }
+      return mode === 'raw' ? backtrace.raw(env) : backtrace.symbols();
     },
 
     retain(value) {

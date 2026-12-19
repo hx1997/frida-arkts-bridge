@@ -193,6 +193,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | `ark.property(object, name)` | 读属性（基本值直接返回，对象返回引用） |
 | `ark.cast(value)` | 把值包装成引用（已是引用时原样返回） |
 | `ark.retain(value)` | 同 `ark.cast`，返回持久引用 |
+| `ark.backtrace([mode])` | `'raw'`（默认）返回运行时 `Error` 的原始栈文本与帧；`'symbols'` 返回符号化的 native 栈 |
 | `ark.names(object)` | 枚举属性名（模块命名空间也能枚举） |
 | `ark.methods(object)` | 枚举实例方法（沿原型链） |
 | `ark.statics(type)` | 枚举静态方法 |
@@ -213,6 +214,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | `Ark.isMainThread()` | 当前线程是否就是 ArkTS 主线程 |
 | `Ark.available` | 运行时 env/vm 是否已就绪（spawn 早期为 `false`） |
 | `Ark.retain(ref)` | 保留一个 ArkTS 引用（已 dispose 后不可用） |
+| `Ark.backtrace([mode])` | `'raw'` / `'symbols'`，只能在 ArkTS 线程调用 |
 | `Ark.modules()` | 同步返回已加载模块名列表，REPL 可直接看到结果 |
 | `Ark.records(moduleName)` | 同步返回模块的 record 名列表，需显式指定模块 |
 | `Ark.dispose()` | 释放调度句柄并拒绝未完成任务（需先 restore 所有 hook） |
@@ -262,6 +264,10 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
   未加载模块不在运行时里；完整模块列表需要 BMS/安装信息，不属于本桥接范围
 - `Ark.performNow()` 只能在 ArkTS 线程上调用（perform 回调或 ArkTS hook 回调内），
   其他线程会抛 `Ark.performNow must be called on the ArkTS thread`
+- `Ark.backtrace('raw')` 在无 source map 的 release 构建里只包含 native PC，
+  拿不到 ArkTS 方法名；`'symbols'` 模式优先使用 `libasync_stack` 的异步栈，
+  普通 napi 回调里 submitter stack id 通常为 0，此时退回 Frida 的 native 回溯
+- backtrace 只覆盖当前 bridge 接管的主引擎线程，worker 线程不在范围内
 - spawn 模式下首个 `Ark.perform` 会等待运行时就绪；等待期间 `Ark.available` 为 `false`
 - `ark.records()` 会调用运行时内部函数，调用前先用不变量验证 `JSPandaFile` 布局
   （哈希表形状、描述串与键相等、abc 头大小、方法表范围、前 64 个 method id 能解析出
