@@ -9,7 +9,7 @@ module.exports = {
   tsfn: null,
   dispatchCallback: null,
   envCleanupHook: null,
-  seedListener: null,
+  sniffDisabled: false,
   running: false,
   disposed: false,
   pending: [],

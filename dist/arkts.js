@@ -52,7 +52,7 @@ module.exports = {
   tsfn: null,
   dispatchCallback: null,
   envCleanupHook: null,
-  seedListener: null,
+  sniffDisabled: false,
   running: false,
   disposed: false,
   pending: [],
@@ -468,35 +468,34 @@ function startLoop(env) {
     'register env cleanup hook');
 }
 
-// The first napi callback on the ArkTS thread is used to learn the env and to
-// create the thread-safe function that lets the host schedule work onto that
-// thread.
-function seed() {
-  if (state.seedListener !== null) return;
-  let seeded = false;
-  state.seedListener = Interceptor.attach(
-    bindings.napi.getExportByName('napi_get_cb_info'), {
-      onEnter(args) {
-        if (seeded) return;
-        seeded = true;
-        const env = args[0];
-        let error;
-        try {
-          startLoop(env);
-          dispatch(env, this.threadId);
-        } catch (cause) {
-          error = cause;
-        } finally {
-          // Detach after the intercepted call returns. On initialization
-          // failure, reject this batch once a new batch can attach a listener.
-          setTimeout(() => {
-            state.seedListener.detach();
-            state.seedListener = null;
-            if (error !== undefined) rejectPending(error);
-          }, 0);
-        }
-      }
-    });
+// The runtime keeps its main-thread engine in a process-global slot, so the
+// env can be adopted without waiting for one of its napi callbacks.
+function findMainEnv() {
+  try {
+    const symbol = bindings.napi.findExportByName(
+      '_ZN12NativeEngine19g_mainThreadEngine_E');
+    if (symbol === null) return null;
+    const env = symbol.readPointer();
+    return env.isNull() ? null : env;
+  } catch (error) {
+    return null;
+  }
+}
+
+function trySniffedStart() {
+  if (state.sniffDisabled) return false;
+  const env = findMainEnv();
+  if (env === null) return false;
+  try {
+    startLoop(env);
+    return true;
+  } catch (error) {
+    state.sniffDisabled = true;
+    state.env = null;
+    state.vm = null;
+    state.tsfn = null;
+    return false;
+  }
 }
 
 function perform(callback) {
@@ -512,9 +511,16 @@ function perform(callback) {
     const task = { callback, resolve, reject };
     state.pending.push(task);
     try {
-      if (state.tsfn === null) seed();
-      else if (!state.running) check(bindings.callThreadsafeFunction(state.tsfn, ptr(0), 0),
-        'schedule ArkTS work');
+      if (state.tsfn === null && !trySniffedStart()) {
+        const index = state.pending.indexOf(task);
+        if (index !== -1) state.pending.splice(index, 1);
+        reject(new Error('Unable to locate the ArkTS runtime environment'));
+        return;
+      }
+      if (!state.running) {
+        check(bindings.callThreadsafeFunction(state.tsfn, ptr(0), 0),
+          'schedule ArkTS work');
+      }
     } catch (error) {
       const index = state.pending.indexOf(task);
       if (index !== -1) state.pending.splice(index, 1);
