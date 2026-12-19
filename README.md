@@ -93,13 +93,15 @@ Ark.perform((ark) => {
 
 `ark.module(moduleInfo, path)` 的两个参数对应应用包里的两层命名，第一次使用时最容易卡在这里。
 
-### moduleInfo = "<bundleName>/<moduleName>"
+两个参数都是字符串：`moduleInfo` 形如 `"com.example.myapp/entry"`，`path` 形如 `"entry/src/main/ets/pages/Model"`。
+
+### moduleInfo：包名/模块名
 
 - `bundleName`：应用包名，见工程的 `AppScope/app.json5`，例如 `com.example.myapp`
 - `moduleName`：HAP 模块名，见模块的 `module.json5` 里的 `name`，常见是 `entry`
 - 例：包名 `com.h7.sideapp` + 模块 `entry` → `"com.h7.sideapp/entry"`
 
-### path = 模块内的源文件记录路径
+### path：模块内的源文件记录路径
 
 等于该 `.ets/.ts` 源文件**相对工程根目录**的路径，去掉扩展名，并把模块目录名放在最前面：
 
