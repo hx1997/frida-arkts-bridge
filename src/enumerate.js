@@ -31,7 +31,7 @@ const MAX_ENTITY_ID = 64 * 1024 * 1024;
 // Record enumeration touches the runtime with method ids, so it is limited to
 // builds whose behaviour has been verified. modules() stays available on every
 // build because it only reads memory after invariant checks.
-const VERIFIED_BUILDS = new Set([10596352, 10840984, 12091392, 12378112]);
+const VERIFIED_BUILDS = new Set([10596352, 10840984, 12091392, 12378112, 13484032]);
 
 const FILE_PROFILES = [
   { desc: 472, count: 456, literals: 464 }, // 7.0, and other builds with desc at 472
@@ -247,43 +247,48 @@ function discoverPandaFile(node, key, getRecordName) {
 // Functions returning a libc++ string use an indirect return slot. On x86_64
 // that slot is the first argument; on AArch64 it is passed in x8, which Frida
 // cannot express directly, so a tiny trampoline moves it into place.
-function stringCaller(lib, symbol, argTypes) {
+//
+// The call happens in this frame on purpose: building a NativeFunction here and
+// invoking it from a returned closure faults on the OHOS gadget, so this helper
+// performs the call itself.
+function callString(lib, symbol, argTypes, arg0, arg1) {
   const target = getExport(lib, symbol);
-  const dest = Memory.alloc(64);
   if (Process.arch === 'x86_64' || Process.arch === 'x64') {
+    const dest = Memory.alloc(64);
     const fn = new NativeFunction(target, 'pointer', ['pointer'].concat(argTypes));
-    return function (...args) {
-      fn(dest, ...args);
-      return decodeString(dest);
-    };
+    if (arg1 === undefined) fn(dest, arg0); else fn(dest, arg0, arg1);
+    return decodeString(dest);
   }
   if (Process.arch === 'arm64') {
-    const stub = Memory.alloc(32);
-    Memory.patchCode(stub, 32, code => {
-      code.writeU32(0x58000088); // ldr x8, [pc, #16]  -> dest
-      code.add(4).writeU32(0x580000b0); // ldr x16, [pc, #20] -> target
-      code.add(8).writeU32(0xd61f0200); // br x16
-      code.add(12).writeU32(0xd503201f); // nop
-      code.add(16).writePointer(dest);
-      code.add(24).writePointer(target);
-    });
+    // libc++ strings come back through the indirect result register x8. The
+    // trampoline sets x8 and branches to the real function; the page is
+    // written while still RW and only then made executable, which the gadget
+    // handles through the OHOS JITFORT window.
+    const pageSize = Process.pageSize;
+    const stub = Memory.alloc(pageSize);
+    const dest = Memory.alloc(64);
+    stub.writeU32(0x58000088); // ldr x8, [pc, #16]  -> dest
+    stub.add(4).writeU32(0x580000b0); // ldr x16, [pc, #20] -> target
+    stub.add(8).writeU32(0xd61f0200); // br x16
+    stub.add(12).writeU32(0xd503201f); // nop
+    stub.add(16).writePointer(dest);
+    stub.add(24).writePointer(target);
+    Memory.protect(stub, pageSize, 'r-x');
     const fn = new NativeFunction(stub, 'pointer', argTypes);
-    return function (...args) {
-      fn(...args);
-      return decodeString(dest);
-    };
+    if (arg1 === undefined) fn(arg0); else fn(arg0, arg1);
+    return decodeString(dest);
   }
   throw new Error(`String-returning runtime calls are not supported on ${Process.arch}`);
 }
 
 function currentBundleName(vm) {
   const lib = arkModule();
-  return stringCaller(lib, SYMBOLS.getBundleName, ['pointer'])(vm);
+  return callString(lib, SYMBOLS.getBundleName, ['pointer'], vm);
 }
 
 function currentModuleName(vm) {
   const lib = arkModule();
-  return stringCaller(lib, SYMBOLS.getModuleName, ['pointer'])(vm);
+  return callString(lib, SYMBOLS.getModuleName, ['pointer'], vm);
 }
 
 function modules(vm) {
@@ -322,8 +327,8 @@ function records(vm, moduleName) {
   if (!VERIFIED_BUILDS.has(registry.lib.size)) {
     throw new Error(`Record enumeration is not verified on this runtime build (${registry.lib.size} bytes)`);
   }
-  const readName = stringCaller(registry.lib, SYMBOLS.getRecordName,
-    ['pointer', 'uint32']);
+  const readName = (file, id) => callString(registry.lib, SYMBOLS.getRecordName,
+    ['pointer', 'uint32'], file, id);
   let found = null;
   forEachNode(registry.map, (node, key) => {
     if (key.indexOf(suffix) === -1) return;
