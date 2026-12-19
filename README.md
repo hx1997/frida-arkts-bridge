@@ -24,7 +24,7 @@ src/
   deopt.js      AOT→解释器桥的发现与 deopt
   scope.js      perform 回调里的 `ark` 作用域（模块/调用/hook）
 dist/
-  arkts.js      构建产物（IIFE，定义 globalThis.Ark）
+  arkts.js      构建产物（IIFE，定义 globalThis.Ark；不入库，先 node build.js）
 docs/
   arkts-model.md  方舟抽象模型速览（模块/导出/命名空间/record）
 build.js        无依赖打包脚本
@@ -38,6 +38,9 @@ node build.js          # 生成 dist/arkts.js
 
 `build.js` 会把 `src/` 下的 CommonJS 模块内联成一个 IIFE，不依赖 npm 包。
 也可以用 frida-compile 直接编译 `src/index.js`。
+
+`dist/` 不入库；克隆后先执行 `node build.js`，下面示例里的 `dist/arkts.js` 才有内容。
+发布 npm 包时 `prepack` 会自动构建。
 
 ## 接入 Frida
 

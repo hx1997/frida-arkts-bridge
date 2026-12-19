@@ -1,2 +1,3 @@
 .gadget-package/
 *.so
+dist/

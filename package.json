@@ -5,6 +5,7 @@
   "main": "dist/arkts.js",
   "scripts": {
     "build": "node build.js",
+    "prepack": "node build.js",
     "check": "node --check src/index.js && node --check build.js"
   },
   "files": [
