@@ -1,7 +1,7 @@
 'use strict';
 
 // Native surface of the bridge. Everything here is a thin binding around
-// NAPI / libuv / runtime exports; no runtime layout assumptions live here.
+// NAPI / runtime exports; no runtime layout assumptions live here.
 
 // Frida's module list can miss libraries that the process loaded, and the
 // loader reports some of them under an unexpected name, so fall back to the
@@ -26,7 +26,6 @@ function findModule(name) {
 
 const napi = findModule('libace_napi.z.so');
 const ark = findModule('libark_jsruntime.so');
-const uv = findModule('libuv.so');
 
 function api(module, name, result, args) {
   return new NativeFunction(module.getExportByName(name), result, args);
@@ -37,13 +36,11 @@ const n = (name, result, args) => api(napi, name, result, args);
 const bindings = {
   napi,
   ark,
-  uv,
   openScope: n('napi_open_handle_scope', 'int', ['pointer', 'pointer']),
   closeScope: n('napi_close_handle_scope', 'int', ['pointer', 'pointer']),
   getGlobal: n('napi_get_global', 'int', ['pointer', 'pointer']),
   strictEquals: n('napi_strict_equals', 'int',
     ['pointer', 'pointer', 'pointer', 'pointer']),
-  getLoop: n('napi_get_uv_event_loop', 'int', ['pointer', 'pointer']),
   loadModule: n('napi_load_module_with_info', 'int',
     ['pointer', 'pointer', 'pointer', 'pointer']),
   getProperty: n('napi_get_named_property', 'int',
@@ -97,10 +94,15 @@ const bindings = {
     ['pointer', 'pointer']),
   getEnv: api(ark, '_ZN5panda6JSNApi6GetEnvEPNS_10ecmascript6EcmaVME',
     'pointer', ['pointer']),
-  asyncSize: api(uv, 'uv_handle_size', 'ulong', ['int']),
-  asyncInit: api(uv, 'uv_async_init', 'int', ['pointer', 'pointer', 'pointer']),
-  asyncSend: api(uv, 'uv_async_send', 'int', ['pointer']),
-  asyncClose: api(uv, 'uv_close', 'void', ['pointer', 'pointer'])
+  createThreadsafeFunction: n('napi_create_threadsafe_function', 'int',
+    ['pointer', 'pointer', 'pointer', 'pointer', 'ulong', 'ulong', 'pointer',
+      'pointer', 'pointer', 'pointer', 'pointer']),
+  callThreadsafeFunction: n('napi_call_threadsafe_function', 'int',
+    ['pointer', 'pointer', 'int']),
+  releaseThreadsafeFunction: n('napi_release_threadsafe_function', 'int',
+    ['pointer', 'int']),
+  addEnvCleanupHook: n('napi_add_env_cleanup_hook', 'int',
+    ['pointer', 'pointer', 'pointer'])
 };
 
 function exceptionMessage(env) {

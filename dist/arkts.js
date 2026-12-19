@@ -49,9 +49,9 @@ if (typeof module !== 'undefined' && module.exports) module.exports = Ark;
 module.exports = {
   env: null,
   vm: null,
-  loopHandle: null,
-  asyncCallback: null,
-  closeCallback: null,
+  tsfn: null,
+  dispatchCallback: null,
+  envCleanupHook: null,
   seedListener: null,
   running: false,
   disposed: false,
@@ -190,7 +190,7 @@ module.exports = { argumentsArray, toValue, fromValue, ArkReference };
 'use strict';
 
 // Native surface of the bridge. Everything here is a thin binding around
-// NAPI / libuv / runtime exports; no runtime layout assumptions live here.
+// NAPI / runtime exports; no runtime layout assumptions live here.
 
 // Frida's module list can miss libraries that the process loaded, and the
 // loader reports some of them under an unexpected name, so fall back to the
@@ -215,7 +215,6 @@ function findModule(name) {
 
 const napi = findModule('libace_napi.z.so');
 const ark = findModule('libark_jsruntime.so');
-const uv = findModule('libuv.so');
 
 function api(module, name, result, args) {
   return new NativeFunction(module.getExportByName(name), result, args);
@@ -226,13 +225,11 @@ const n = (name, result, args) => api(napi, name, result, args);
 const bindings = {
   napi,
   ark,
-  uv,
   openScope: n('napi_open_handle_scope', 'int', ['pointer', 'pointer']),
   closeScope: n('napi_close_handle_scope', 'int', ['pointer', 'pointer']),
   getGlobal: n('napi_get_global', 'int', ['pointer', 'pointer']),
   strictEquals: n('napi_strict_equals', 'int',
     ['pointer', 'pointer', 'pointer', 'pointer']),
-  getLoop: n('napi_get_uv_event_loop', 'int', ['pointer', 'pointer']),
   loadModule: n('napi_load_module_with_info', 'int',
     ['pointer', 'pointer', 'pointer', 'pointer']),
   getProperty: n('napi_get_named_property', 'int',
@@ -286,10 +283,15 @@ const bindings = {
     ['pointer', 'pointer']),
   getEnv: api(ark, '_ZN5panda6JSNApi6GetEnvEPNS_10ecmascript6EcmaVME',
     'pointer', ['pointer']),
-  asyncSize: api(uv, 'uv_handle_size', 'ulong', ['int']),
-  asyncInit: api(uv, 'uv_async_init', 'int', ['pointer', 'pointer', 'pointer']),
-  asyncSend: api(uv, 'uv_async_send', 'int', ['pointer']),
-  asyncClose: api(uv, 'uv_close', 'void', ['pointer', 'pointer'])
+  createThreadsafeFunction: n('napi_create_threadsafe_function', 'int',
+    ['pointer', 'pointer', 'pointer', 'pointer', 'ulong', 'ulong', 'pointer',
+      'pointer', 'pointer', 'pointer', 'pointer']),
+  callThreadsafeFunction: n('napi_call_threadsafe_function', 'int',
+    ['pointer', 'pointer', 'int']),
+  releaseThreadsafeFunction: n('napi_release_threadsafe_function', 'int',
+    ['pointer', 'int']),
+  addEnvCleanupHook: n('napi_add_env_cleanup_hook', 'int',
+    ['pointer', 'pointer', 'pointer'])
 };
 
 function exceptionMessage(env) {
@@ -434,20 +436,41 @@ function dispatch(env, threadId) {
   }
 }
 
+// Work reaches the ArkTS thread through a thread-safe function: napi callbacks
+// are bound to that thread, and napi_call_threadsafe_function is the supported
+// way to reach it from here.
 function startLoop(env) {
   vmFromEnv(env);
-  const loop = out(slot => bindings.getLoop(env, slot), 'get UV loop');
-  // UV_ASYNC is handle type 1.
-  const handle = Memory.alloc(bindings.asyncSize(1));
-  const callback = new NativeCallback(() => dispatch(env, Process.getCurrentThreadId()),
-    'void', ['pointer']);
-  check(bindings.asyncInit(loop, handle, callback), 'initialize UV async');
-  state.loopHandle = handle;
-  state.asyncCallback = callback;
+
+  const dispatchCallback = new NativeCallback(function (envPointer, jsCallback, context, data) {
+    dispatch(envPointer, Process.getCurrentThreadId());
+  }, 'void', ['pointer', 'pointer', 'pointer', 'pointer']);
+
+  const name = Memory.allocUtf8String('arkts-bridge');
+  const resourceSlot = Memory.alloc(Process.pointerSize);
+  check(bindings.createString(env, name, 12, resourceSlot), 'create resource name');
+
+  const tsfnSlot = Memory.alloc(Process.pointerSize);
+  check(bindings.createThreadsafeFunction(env, ptr(0), ptr(0),
+    resourceSlot.readPointer(), 0, 1, ptr(0), ptr(0), ptr(0), dispatchCallback,
+    tsfnSlot), 'create thread-safe function');
+
+  state.tsfn = tsfnSlot.readPointer();
+  state.dispatchCallback = dispatchCallback;
+  state.envCleanupHook = new NativeCallback(function () {
+    state.env = null;
+    state.vm = null;
+    state.tsfn = null;
+    state.resolvedVms.clear();
+    rejectPending(new Error('ArkTS runtime has been torn down'));
+  }, 'void', ['pointer']);
+  check(bindings.addEnvCleanupHook(env, state.envCleanupHook, ptr(0)),
+    'register env cleanup hook');
 }
 
 // The first napi callback on the ArkTS thread is used to learn the env and to
-// start the uv handle that lets the host schedule work onto that loop.
+// create the thread-safe function that lets the host schedule work onto that
+// thread.
 function seed() {
   if (state.seedListener !== null) return;
   let seeded = false;
@@ -489,8 +512,8 @@ function perform(callback) {
     const task = { callback, resolve, reject };
     state.pending.push(task);
     try {
-      if (state.loopHandle === null) seed();
-      else if (!state.running) check(bindings.asyncSend(state.loopHandle),
+      if (state.tsfn === null) seed();
+      else if (!state.running) check(bindings.callThreadsafeFunction(state.tsfn, ptr(0), 0),
         'schedule ArkTS work');
     } catch (error) {
       const index = state.pending.indexOf(task);
@@ -506,17 +529,13 @@ function dispose() {
       if (state.hooks.size !== 0) throw new Error('Restore hooks before disposing');
       state.disposed = true;
       rejectPending(new Error('Ark bridge has been disposed'));
-      state.closeCallback = new NativeCallback(() => {
-        // Keep the native callback alive until it has returned. The caller
-        // may unload this script as soon as the promise resolves.
-        setTimeout(() => {
-          state.loopHandle = null;
-          state.asyncCallback = null;
-          state.closeCallback = null;
-          resolve();
-        }, 0);
-      }, 'void', ['pointer']);
-      bindings.asyncClose(state.loopHandle, state.closeCallback);
+      if (state.tsfn !== null) {
+        check(bindings.releaseThreadsafeFunction(state.tsfn, 0),
+          'release thread-safe function');
+        state.tsfn = null;
+      }
+      // Keep the callback alive until the released function has returned.
+      setTimeout(resolve, 0);
     }).catch(reject);
   });
 }

@@ -6,9 +6,9 @@
 module.exports = {
   env: null,
   vm: null,
-  loopHandle: null,
-  asyncCallback: null,
-  closeCallback: null,
+  tsfn: null,
+  dispatchCallback: null,
+  envCleanupHook: null,
   seedListener: null,
   running: false,
   disposed: false,
