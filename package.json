@@ -1,0 +1,26 @@
+{
+  "name": "frida-arkts-bridge",
+  "version": "0.2.0",
+  "description": "Frida bridge for ArkTS (OpenHarmony): module/export access, value conversion, method-entry hooks and AOT deopt",
+  "main": "dist/arkts.js",
+  "scripts": {
+    "build": "node build.js",
+    "check": "node --check src/index.js && node --check build.js"
+  },
+  "files": [
+    "dist",
+    "src",
+    "build.js",
+    "README.md"
+  ],
+  "keywords": [
+    "frida",
+    "arkts",
+    "openharmony",
+    "harmonyos",
+    "hook",
+    "aot"
+  ],
+  "license": "MIT",
+  "author": "hx1997"
+}

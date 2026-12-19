@@ -1,0 +1,94 @@
+'use strict';
+
+// JSFunction layout knowledge.
+//
+// A JSFunction keeps its Method pointer and a cached code entry side by side,
+// and both mirror the same entry. Cached references dispatch through exactly
+// these slots, so rewriting them redirects calls that never look the property
+// up again. A napi function fills the same object layout, so its state can be
+// transplanted onto the target and copied back for restore.
+//
+// The absolute offset of the Method pointer differs between runtime versions
+// (24 on 6.0, 32 on 7.0), but the fields that follow it are fixed relative to
+// it: CodeEntry, Length/flags, ProtoOrHClass, LexicalEnv, HomeObject. So the
+// layout is discovered from the mirror invariant instead of hardcoded offsets,
+// and the copy size follows from the discovered offset.
+
+const MIRROR_FIELD = 32; // Method::codeEntryOrLiteral
+const METHOD_TAIL = 48; // Method .. HomeObject span inside the function object
+const SCAN_START = 8;
+const SCAN_END = 96;
+
+const layouts = new Map();
+
+function probe(object, methodOffset) {
+  try {
+    const method = object.add(methodOffset).readPointer();
+    if (method.isNull() || !method.and(7).equals(ptr(0))) return null;
+    const entry = object.add(methodOffset + Process.pointerSize).readPointer();
+    if (entry.isNull() || !method.add(MIRROR_FIELD).readPointer().equals(entry)) return null;
+    // A Method is a heap object, so its class word is a tagged pointer.
+    const classWord = method.readPointer();
+    if (classWord.isNull()) return null;
+    return { method, entry };
+  } catch (error) {
+    return null;
+  }
+}
+
+function stillValid(layout) {
+  const match = probe(layout.object, layout.methodOffset);
+  return match !== null;
+}
+
+function functionLayout(handle) {
+  const object = handle.readPointer();
+  const cached = layouts.get(object.toString());
+  if (cached !== undefined) {
+    if (stillValid(cached)) return cached;
+    layouts.delete(object.toString());
+  }
+
+  const matches = [];
+  for (let offset = SCAN_START; offset <= SCAN_END; offset += Process.pointerSize) {
+    if (probe(object, offset) !== null) matches.push(offset);
+  }
+  if (matches.length !== 1) {
+    throw new Error(`Unable to locate the JSFunction method slots ` +
+      `(${matches.length} mirror candidates)`);
+  }
+  const layout = {
+    object,
+    methodOffset: matches[0],
+    copySize: matches[0] + METHOD_TAIL
+  };
+  layouts.set(object.toString(), layout);
+  return layout;
+}
+
+function snapshotWords(source, size) {
+  const words = [];
+  for (let offset = 0; offset < size; offset += Process.pointerSize) {
+    words.push(source.add(offset).readPointer());
+  }
+  return words;
+}
+
+function restoreWords(destination, words) {
+  words.forEach((word, index) => {
+    destination.add(index * Process.pointerSize).writePointer(word);
+  });
+}
+
+function copyWords(destination, source, size) {
+  restoreWords(destination, snapshotWords(source, size));
+}
+
+module.exports = {
+  functionLayout,
+  snapshotWords,
+  restoreWords,
+  copyWords,
+  MIRROR_FIELD,
+  METHOD_TAIL
+};
