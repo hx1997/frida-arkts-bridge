@@ -469,6 +469,31 @@ function context(env, vm, threadId) {
     throw new Error('Unable to locate the JSFunction method slots');
   }
 
+  // An AOT-compiled method keeps an interpreter bridge in the JSThread; a
+  // deopt hands the method back to that bridge without losing the frame.
+  // These offsets and slots were verified on the x86_64 7.0 runtime.
+  const DEOPT_RUNTIME = {
+    size: 12091392,
+    bridgeSlot: 896,
+    getThread: 0x6c79b0,
+    clearAot: 0x68cda0,
+    clearFlags: 0x672fe0
+  };
+
+  function deoptRuntime() {
+    for (const module of Process.enumerateModules()) {
+      if (module.name !== 'libark_jsruntime.so' || module.size !== DEOPT_RUNTIME.size) continue;
+      try {
+        if (module.base.add(DEOPT_RUNTIME.getThread).readU8() !== 0x50) continue;
+        if (module.base.add(DEOPT_RUNTIME.clearAot).readU8() !== 0x48) continue;
+        if (module.base.add(DEOPT_RUNTIME.clearFlags).readU8() !== 0x80) continue;
+      } catch (error) {
+        continue;
+      }
+      return module;
+    }
+    throw new Error('deopt is not supported on this runtime');
+  }
   function snapshotWords(source, size) {
     const words = [];
     for (let offset = 0; offset < size; offset += Process.pointerSize) {
@@ -561,6 +586,31 @@ function context(env, vm, threadId) {
       return fromValue(env, result);
     },
 
+    // Clear the method AOT flag and hand the entry back to the interpreter
+    // bridge the runtime keeps for exactly this transition.
+    deopt(fn) {
+      const layout = functionLayout(toValue(env, fn));
+      const method = layout.object.add(layout.methodOffset).readPointer();
+      const field = method.add(16).readU64();
+      if (field.shr(61).and(1).toNumber() === 0) return false;
+      const fast = field.shr(63).and(1).toNumber() === 1;
+      const module = deoptRuntime();
+      const getThread = new NativeFunction(module.base.add(DEOPT_RUNTIME.getThread),
+        'pointer', []);
+      const clearAot = new NativeFunction(module.base.add(DEOPT_RUNTIME.clearAot),
+        'void', ['pointer', 'pointer']);
+      const clearFlags = new NativeFunction(module.base.add(DEOPT_RUNTIME.clearFlags),
+        'void', ['pointer']);
+      const thread = getThread();
+      if (thread.isNull()) throw new Error('deopt: no current thread');
+      const slot = DEOPT_RUNTIME.bridgeSlot * Process.pointerSize +
+        (fast ? Process.pointerSize : 0);
+      const entry = thread.add(slot).readPointer();
+      clearAot(method, entry);
+      layout.object.add(layout.methodOffset + Process.pointerSize).writePointer(entry);
+      clearFlags(layout.object);
+      return true;
+    },
     set(receiver, name, value) {
       const key = Memory.allocUtf8String(name);
       check(setProperty(env, toValue(env, receiver), key, toValue(env, value)),
