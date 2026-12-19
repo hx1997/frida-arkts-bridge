@@ -11,7 +11,8 @@
     "dist",
     "src",
     "build.js",
-    "README.md"
+    "README.md",
+    "docs"
   ],
   "keywords": [
     "frida",

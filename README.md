@@ -23,6 +23,8 @@ src/
   scope.js      perform 回调里的 `ark` 作用域（模块/调用/hook）
 dist/
   arkts.js      构建产物（IIFE，定义 globalThis.Ark）
+docs/
+  arkts-model.md  方舟抽象模型速览（模块/导出/命名空间/record）
 build.js        无依赖打包脚本
 ```
 
@@ -90,6 +92,9 @@ Ark.perform((ark) => {
 因此可以直接调用 napi 能力，不需要额外的加锁或调度。
 
 ## 如何填写 moduleInfo 与 path
+
+> 不熟悉方舟的模块、导出、命名空间、record 这些概念？先读
+> [方舟运行时抽象模型速览](docs/arkts-model.md)。
 
 `ark.module(moduleInfo, path)` 的两个参数对应应用包里的两层命名，第一次使用时最容易卡在这里。
 
