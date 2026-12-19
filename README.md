@@ -23,8 +23,6 @@ src/
   layout.js     JSFunction 布局探测、快照/移植
   deopt.js      AOT→解释器桥的发现与 deopt
   scope.js      perform 回调里的 `ark` 作用域（模块/调用/hook）
-dist/
-  arkts.js      构建产物（IIFE，定义 globalThis.Ark；不入库，先 node build.js）
 docs/
   arkts-model.md  方舟抽象模型速览（模块/导出/命名空间/record）
 build.js        无依赖打包脚本
@@ -80,7 +78,7 @@ spawn 时脚本加载阶段运行时可能还没就绪，`Ark.perform` 会自动
 
 ```bash
 hdc fport tcp:37042 tcp:27042
-frida -H 127.0.0.1:37042 -l dist/arkts.js
+frida -H 127.0.0.1:37042 -n Gadget -l dist/arkts.js
 ```
 
 桥接不要求应用做任何配合，也不需要预先在 ArkTS 侧注册回调。
