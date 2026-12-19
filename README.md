@@ -192,7 +192,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | `ark.records([moduleName])` | 列出某模块（默认当前模块）的全部 record 名，结果可直接作为 `ark.module` 的 `path` |
 | `ark.property(object, name)` | 读属性（基本值直接返回，对象返回引用） |
 | `ark.cast(value)` | 把值包装成引用（已是引用时原样返回） |
-| `ark.retain(value)` | 同 `ark.cast`，返回持久引用（对应 `Java.retain`） |
+| `ark.retain(value)` | 同 `ark.cast`，返回持久引用 |
 | `ark.names(object)` | 枚举属性名（模块命名空间也能枚举） |
 | `ark.methods(object)` | 枚举实例方法（沿原型链） |
 | `ark.statics(type)` | 枚举静态方法 |
@@ -212,7 +212,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | `Ark.performNow(fn)` | 已在 ArkTS 线程上时同步执行并返回结果；其他线程调用会抛错 |
 | `Ark.isMainThread()` | 当前线程是否就是 ArkTS 主线程 |
 | `Ark.available` | 运行时 env/vm 是否已就绪（spawn 早期为 `false`） |
-| `Ark.retain(ref)` | 保留一个 ArkTS 引用（对应 `Java.retain`；已 dispose 后不可用） |
+| `Ark.retain(ref)` | 保留一个 ArkTS 引用（已 dispose 后不可用） |
 | `Ark.modules()` | 同步返回已加载模块名列表，REPL 可直接看到结果 |
 | `Ark.records(moduleName)` | 同步返回模块的 record 名列表，需显式指定模块 |
 | `Ark.dispose()` | 释放调度句柄并拒绝未完成任务（需先 restore 所有 hook） |
@@ -246,9 +246,6 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
   机器码特征（`JSThread::GetCurrent`、`Method::ClearAOTStatusWhenDeopt`、
   `JSFunctionBase::ClearCompiledCodeFlags`），再验证 `JSThread` 里保存的解释器桥入口
   落在 `stub.an` 的 `r-x` 段。未知构建会显式报 `deopt is not supported on this runtime`。
-- **启动就绪**：读取 `EventRunner::mainRunner_` 的线程号（启动前为 0）判断主循环是否
-  已运行，并 hook 一次性的 `ApplicationImpl::PerformAppReady` 作为事件信号；spawn
-  早期到达的 `Ark.perform` 先排队，就绪后再创建 thread-safe function 并清空队列。
 - 模块定位优先 `Process.getModuleByName`，失败时枚举模块，再回退到
   `/system/lib64/platformsdk`、`/system/lib64`。
 - **模块/记录枚举**：通过导出符号 `JSPandaFileManager::GetInstance`
