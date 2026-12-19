@@ -14,8 +14,10 @@
 ```
 src/
   index.js      入口：组装全局 Ark（perform/dispose）
-  scheduler.js  在 ArkTS 线程上调度（uv_async + napi callback 播种）
-  native.js     napi/libuv/运行时导出绑定
+  scheduler.js  在 ArkTS 线程上调度（thread-safe function + 启动就绪检测）
+  state.js      调度与生命周期共享状态
+  enumerate.js  已加载模块与 record 枚举
+  native.js     napi 与运行时导出绑定
   errors.js     napi 状态检查与异常提取
   values.js     值转换与 ArkReference
   layout.js     JSFunction 布局探测、快照/移植
@@ -41,18 +43,44 @@ node build.js          # 生成 dist/arkts.js
 
 ### 方式一：命令行加载
 
-把构建产物作为脚本加载到目标进程（Gadget 或 frida-server 均可）：
+把构建产物作为脚本加载到目标进程（Gadget 或 frida-server 均可）。
+
+附加到已运行的应用：
 
 ```bash
-frida -U -f com.example.app -l dist/arkts.js --no-pause
-# 或附加到已运行进程
-frida -U com.example.app -l dist/arkts.js
+hdc shell "/data/local/tmp/frida-server -l 127.0.0.1:27052"
+hdc fport tcp:37052 tcp:27052
+frida -H 127.0.0.1:37052 -p $(hdc shell pidof com.example.app) -l dist/arkts.js
 ```
+
+spawn 模式需要 root（`hdc shell whoami` 为 `root`）；OpenHarmony 7.0 还需要先关闭
+appspawn 预加载并重启 appspawn：
+
+```bash
+hdc shell param set persist.appspawn.preload false
+hdc shell "kill -9 $(pidof appspawn)"
+```
+
+之后就可以 spawn：
+
+```bash
+frida -H 127.0.0.1:37052 -f com.example.app -l dist/arkts.js
+```
+
+spawn 时脚本加载阶段运行时可能还没就绪，`Ark.perform` 会自动排队，等 ArkTS
+主循环启动后再执行，不需要在脚本里手动等待。
 
 ### 方式二：作为 Gadget 脚本
 
 在 `frida-gadget.config` 里把脚本配置为启动脚本，或通过会话 `script.load()` 加载
-`dist/arkts.js`。桥接不要求应用做任何配合，也不需要预先在 ArkTS 侧注册回调。
+`dist/arkts.js`：
+
+```bash
+hdc fport tcp:37042 tcp:27042
+frida -H 127.0.0.1:37042 -l dist/arkts.js
+```
+
+桥接不要求应用做任何配合，也不需要预先在 ArkTS 侧注册回调。
 
 ### 方式三：嵌入自己的 agent
 
@@ -96,7 +124,8 @@ Ark.perform(async (ark) => {
 ```
 
 `Ark.perform` 返回 Promise；回调在目标 ArkTS 线程上、在一个 handle scope 内执行，
-因此可以直接调用 napi 能力，不需要额外的加锁或调度。
+因此可以直接调用 napi 能力，不需要额外的加锁或调度。已经在 ArkTS 线程上时，
+可以用同步的 `Ark.performNow` 直接执行（见下方 API 表）。
 
 ## 如何填写 moduleInfo 与 path
 
@@ -162,6 +191,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | `ark.records([moduleName])` | 列出某模块（默认当前模块）的全部 record 名，结果可直接作为 `ark.module` 的 `path` |
 | `ark.property(object, name)` | 读属性（基本值直接返回，对象返回引用） |
 | `ark.cast(value)` | 把值包装成引用（已是引用时原样返回） |
+| `ark.retain(value)` | 同 `ark.cast`，返回持久引用（对应 `Java.retain`） |
 | `ark.names(object)` | 枚举属性名（模块命名空间也能枚举） |
 | `ark.methods(object)` | 枚举实例方法（沿原型链） |
 | `ark.statics(type)` | 枚举静态方法 |
@@ -177,11 +207,15 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 
 | API | 说明 |
 | --- | --- |
-| `Ark.perform(fn)` | 在 ArkTS 线程上执行，回调收到 `ark` 作用域；返回 Promise |
+| `Ark.perform(fn)` | 在 ArkTS 线程上执行，回调收到 `ark` 作用域；返回 Promise；spawn 时会等到运行时就绪 |
+| `Ark.performNow(fn)` | 已在 ArkTS 线程上时同步执行并返回结果；其他线程调用会抛错 |
+| `Ark.isMainThread()` | 当前线程是否就是 ArkTS 主线程 |
+| `Ark.available` | 运行时 env/vm 是否已就绪（spawn 早期为 `false`） |
+| `Ark.retain(ref)` | 保留一个 ArkTS 引用（对应 `Java.retain`；已 dispose 后不可用） |
 | `Ark.modules()` | 同步返回已加载模块名列表，REPL 可直接看到结果 |
 | `Ark.records(moduleName)` | 同步返回模块的 record 名列表，需显式指定模块 |
 | `Ark.dispose()` | 释放调度句柄并拒绝未完成任务（需先 restore 所有 hook） |
-| `Ark.describe()` | 当前 env/vm/hook 计数的快照 |
+| `Ark.describe()` | env/vm/hook 计数、pending、running、主线程 id 的快照 |
 | `Ark.Reference` | 持久引用类型，跨回调传值用 |
 
 ### hook 回调
@@ -211,6 +245,9 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
   机器码特征（`JSThread::GetCurrent`、`Method::ClearAOTStatusWhenDeopt`、
   `JSFunctionBase::ClearCompiledCodeFlags`），再验证 `JSThread` 里保存的解释器桥入口
   落在 `stub.an` 的 `r-x` 段。未知构建会显式报 `deopt is not supported on this runtime`。
+- **启动就绪**：读取 `EventRunner::mainRunner_` 的线程号（启动前为 0）判断主循环是否
+  已运行，并 hook 一次性的 `ApplicationImpl::PerformAppReady` 作为事件信号；spawn
+  早期到达的 `Ark.perform` 先排队，就绪后再创建 thread-safe function 并清空队列。
 - 模块定位优先 `Process.getModuleByName`，失败时枚举模块，再回退到
   `/system/lib64/platformsdk`、`/system/lib64`。
 - **模块/记录枚举**：通过导出符号 `JSPandaFileManager::GetInstance`
@@ -221,9 +258,13 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 ## 已知限制
 
 - AOT 编译器若把被调方法内联进调用者，改写被调函数入口不会生效；需要改为 deopt 调用者
-- hook 基于对 JSFunction 对象前 80/72 字节的移植与恢复，只对经过函数入口的调用生效
+- hook 基于探测到的 JSFunction 布局做移植与恢复（6.0/7.0 为前 80/72 字节），
+  只对经过函数入口的调用生效
 - `ark.modules()` 只能看到运行时**已经加载**的 pandafile（以及当前模块），
   未加载模块不在运行时里；完整模块列表需要 BMS/安装信息，不属于本桥接范围
+- `Ark.performNow()` 只能在 ArkTS 线程上调用（perform 回调或 ArkTS hook 回调内），
+  其他线程会抛 `Ark.performNow must be called on the ArkTS thread`
+- spawn 模式下首个 `Ark.perform` 会等待运行时就绪；等待期间 `Ark.available` 为 `false`
 - `ark.records()` 会调用运行时内部函数，调用前先用不变量验证 `JSPandaFile` 布局
   （哈希表形状、描述串与键相等、abc 头大小、方法表范围、前 64 个 method id 能解析出
   至少两个合法 record 名）；不满足时显式抛
