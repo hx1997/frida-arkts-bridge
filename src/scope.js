@@ -8,6 +8,7 @@ const {
 } = require('./values');
 const { functionLayout, snapshotWords, restoreWords, copyWords } = require('./layout');
 const deopt = require('./deopt');
+const enumerate = require('./enumerate');
 
 // Everything in this module runs on the ArkTS thread inside a handle scope.
 // The returned object is the `ark` scope handed to Ark.perform callbacks.
@@ -181,13 +182,46 @@ function context(env, vm, threadId) {
     return false;
   }
 
+  // First argument may be just a module name; the current bundle name is
+  // prepended. A name that already contains a slash is used verbatim.
+  let cachedBundleName = null;
+  function bundleName() {
+    if (cachedBundleName === null) cachedBundleName = enumerate.currentBundleName(vm);
+    return cachedBundleName;
+  }
+
+  function moduleInfoOf(value) {
+    const text = String(value);
+    return text.indexOf('/') === -1 ? `${bundleName()}/${text}` : text;
+  }
+
   const ark = {
     env,
     vm,
     threadId,
 
+    bundleName() {
+      return bundleName();
+    },
+
+    moduleName() {
+      return enumerate.currentModuleName(vm);
+    },
+
+    // Module names of every pandafile the runtime has loaded, plus the module
+    // that is currently executing.
+    modules() {
+      return enumerate.modules(vm);
+    },
+
+    // Record names of one module (defaults to the current one). Returned
+    // strings are already normalized OhmUrl paths accepted by `module`.
+    records(moduleName) {
+      return enumerate.records(vm, moduleName);
+    },
+
     module(moduleInfo, path) {
-      return new ArkReference(env, load(path, moduleInfo));
+      return new ArkReference(env, load(path, moduleInfoOf(moduleInfo)));
     },
 
     // use(namespace, name) mirrors Java.use after a module has been loaded;
@@ -196,7 +230,7 @@ function context(env, vm, threadId) {
       if (first instanceof ArkReference) {
         return new ArkReference(env, property(toValue(env, first), second));
       }
-      const namespace = load(second, first);
+      const namespace = load(second, moduleInfoOf(first));
       return third === undefined ? new ArkReference(env, namespace) :
         new ArkReference(env, property(namespace, third));
     },

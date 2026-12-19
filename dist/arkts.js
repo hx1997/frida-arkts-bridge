@@ -543,6 +543,7 @@ const {
 } = require("values.js");
 const { functionLayout, snapshotWords, restoreWords, copyWords } = require("layout.js");
 const deopt = require("deopt.js");
+const enumerate = require("enumerate.js");
 
 // Everything in this module runs on the ArkTS thread inside a handle scope.
 // The returned object is the `ark` scope handed to Ark.perform callbacks.
@@ -716,13 +717,46 @@ function context(env, vm, threadId) {
     return false;
   }
 
+  // First argument may be just a module name; the current bundle name is
+  // prepended. A name that already contains a slash is used verbatim.
+  let cachedBundleName = null;
+  function bundleName() {
+    if (cachedBundleName === null) cachedBundleName = enumerate.currentBundleName(vm);
+    return cachedBundleName;
+  }
+
+  function moduleInfoOf(value) {
+    const text = String(value);
+    return text.indexOf('/') === -1 ? `${bundleName()}/${text}` : text;
+  }
+
   const ark = {
     env,
     vm,
     threadId,
 
+    bundleName() {
+      return bundleName();
+    },
+
+    moduleName() {
+      return enumerate.currentModuleName(vm);
+    },
+
+    // Module names of every pandafile the runtime has loaded, plus the module
+    // that is currently executing.
+    modules() {
+      return enumerate.modules(vm);
+    },
+
+    // Record names of one module (defaults to the current one). Returned
+    // strings are already normalized OhmUrl paths accepted by `module`.
+    records(moduleName) {
+      return enumerate.records(vm, moduleName);
+    },
+
     module(moduleInfo, path) {
-      return new ArkReference(env, load(path, moduleInfo));
+      return new ArkReference(env, load(path, moduleInfoOf(moduleInfo)));
     },
 
     // use(namespace, name) mirrors Java.use after a module has been loaded;
@@ -731,7 +765,7 @@ function context(env, vm, threadId) {
       if (first instanceof ArkReference) {
         return new ArkReference(env, property(toValue(env, first), second));
       }
-      const namespace = load(second, first);
+      const namespace = load(second, moduleInfoOf(first));
       return third === undefined ? new ArkReference(env, namespace) :
         new ArkReference(env, property(namespace, third));
     },
@@ -1060,6 +1094,334 @@ function deopt(layout) {
 }
 
 module.exports = { deopt, runtime, SIGNATURES, BRIDGE_SLOTS };
+  },
+  "enumerate.js": function (module, exports, require) {
+'use strict';
+
+// Runtime discovery of ArkTS modules and record names.
+//
+// No abc parsing happens here. Module names come from the descriptions the
+// runtime keeps for the pandafiles it has loaded; record names come from the
+// exported JSPandaFile helper, which returns exactly the normalized OhmUrl
+// form that `ark.module` accepts as its path argument.
+//
+// Layouts are version dependent, so every candidate layout is accepted only
+// after invariant checks (hash-table shape, description equality, method
+// literal range, decodable record name) instead of trusting raw offsets.
+
+const SYMBOLS = {
+  getInstance: '_ZN5panda10ecmascript18JSPandaFileManager11GetInstanceEv',
+  getRecordName: '_ZN5panda10ecmascript11JSPandaFile27GetRecordNameWithBundlePackENS_10panda_file4File8EntityIdE',
+  getBundleName: '_ZN5panda6JSNApi13GetBundleNameEPNS_10ecmascript6EcmaVME',
+  getModuleName: '_ZN5panda6JSNApi13GetModuleNameEPNS_10ecmascript6EcmaVME'
+};
+
+const METHOD_LITERAL_SIZE = 32;
+const METHOD_ID_OFFSET = 16;
+const MAX_METHODS = 1000000;
+const MAX_ENTITY_ID = 64 * 1024 * 1024;
+
+// JSPandaFile layouts are identified by the offset of its description string,
+// which can be checked by string equality before any runtime call. The
+// numMethods / methodLiterals offsets are then verified against the real abc
+// file size, so an unknown build can never drive the runtime with a wrong
+// method id.
+// Record enumeration touches the runtime with method ids, so it is limited to
+// builds whose behaviour has been verified. modules() stays available on every
+// build because it only reads memory after invariant checks.
+const VERIFIED_BUILDS = new Set([10596352, 10840984, 12091392, 12378112]);
+
+const FILE_PROFILES = [
+  { desc: 472, count: 456, literals: 464 }, // 7.0, and other builds with desc at 472
+  { desc: 488, count: 472, literals: 480 }, // 6.0
+  { desc: 496, count: 480, literals: 488 } // reserved for newer layouts
+];
+const NODE_OFFSET = 40;
+
+function arkModule() {
+  try {
+    return Process.getModuleByName('libark_jsruntime.so');
+  } catch (error) {
+    const listed = Process.enumerateModules()
+      .find(candidate => candidate.name === 'libark_jsruntime.so');
+    if (listed !== undefined) return listed;
+    throw error;
+  }
+}
+
+function readable(address) {
+  try {
+    address.readPointer();
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+// libc++ string with an empty allocator: short strings inline, long strings
+// with capacity/size/data at +0/+8/+16.
+function decodeString(address) {
+  const sizeByte = address.readU8();
+  if ((sizeByte & 1) !== 0) {
+    const size = address.add(8).readU32();
+    return address.add(16).readPointer().readUtf8String(Math.min(size, 512));
+  }
+  return address.add(1).readUtf8String(Math.min(sizeByte >> 1, 512));
+}
+
+function plausibleKey(text) {
+  return typeof text === 'string' && text.length >= 3 && text.length <= 512 &&
+    text.indexOf('/') !== -1 && !/[\u0000-\u001f]/.test(text);
+}
+
+function plausibleRecord(text) {
+  return typeof text === 'string' && text.length >= 3 && text.length <= 512 &&
+    !/[\u0000-\u001f]/.test(text) &&
+    (text.indexOf('&') !== -1 || text.indexOf('/') !== -1);
+}
+
+function nodeKey(node) {
+  for (const offset of [16, 8]) {
+    try {
+      const text = decodeString(node.add(offset));
+      if (plausibleKey(text)) return text;
+    } catch (error) {
+      // Try the other layout.
+    }
+  }
+  return null;
+}
+
+function findManagerMap(manager) {
+  const candidates = [];
+  for (let offset = 8; offset <= 264; offset += 8) {
+    try {
+      const bucket = manager.add(offset).readPointer();
+      if (bucket.isNull() || !readable(bucket)) continue;
+      const count = manager.add(offset + 8).readU64().toNumber();
+      const first = manager.add(offset + 16).readPointer();
+      if (first.isNull() || !readable(first)) continue;
+      const size = manager.add(offset + 24).readU64().toNumber();
+      if (!(count >= 8 && count <= 1 << 20) || size > count) continue;
+      const key = nodeKey(first);
+      if (key === null) continue;
+      candidates.push({ map: manager.add(offset), count, size, first });
+    } catch (error) {
+      // Not the container.
+    }
+  }
+  if (candidates.length !== 1) {
+    throw new Error(`Unable to locate the pandafile registry (${candidates.length} candidates)`);
+  }
+  return candidates[0];
+}
+
+function forEachNode(map, callback) {
+  let node = map.first;
+  for (let i = 0; i < map.count && !node.isNull(); i++) {
+    const key = nodeKey(node);
+    if (key !== null && callback(node, key) === false) return;
+    node = node.readPointer();
+  }
+}
+
+function getExport(lib, name) {
+  const address = lib.getExportByName(name);
+  if (address === null) throw new Error(`Missing runtime export: ${name}`);
+  return address;
+}
+
+function getInstance() {
+  const lib = arkModule();
+  const instance = new NativeFunction(getExport(lib, SYMBOLS.getInstance), 'pointer', []);
+  const manager = instance();
+  if (manager.isNull()) throw new Error('PandaFileManager is not available');
+  return { lib, manager, map: findManagerMap(manager) };
+}
+
+function pandaFileSize(jspf) {
+  let file;
+  try {
+    file = jspf.readPointer();
+  } catch (error) {
+    return 0;
+  }
+  for (let offset = 0; offset <= 0x100; offset += 8) {
+    try {
+      const base = file.add(offset).readPointer();
+      if (base.isNull()) continue;
+      if (base.readU32() === 0x444e4150) return base.add(16).readU32();
+    } catch (error) {
+      // Not the mapped header.
+    }
+  }
+  return 0;
+}
+
+function readMethodId(literals, index) {
+  const info = literals.add(index * METHOD_LITERAL_SIZE + METHOD_ID_OFFSET);
+  const low = info.readU32();
+  const high = info.add(4).readU32();
+  return ((high & 0xFFFF) * 0x10000) + (low >>> 16);
+}
+
+// `napi_load_module_with_info` accepts the source form on both tested builds,
+// while the normalized "&path&" form is only accepted by 7.0.
+function loadableName(name) {
+  if (name.length > 2 && name[0] === '&' && name[name.length - 1] === '&') {
+    return name.slice(1, -1);
+  }
+  return name;
+}
+
+function recordNames(jspf, count, literals, getRecordName) {
+  const names = [];
+  const seen = new Set();
+  const dest = Memory.alloc(64);
+  for (let i = 0; i < Math.min(count, 20000); i++) {
+    let id;
+    try {
+      id = readMethodId(literals, i);
+    } catch (error) {
+      continue;
+    }
+    if (id === 0 || id > MAX_ENTITY_ID) continue;
+    try {
+      getRecordName(dest, jspf, id);
+      const name = loadableName(decodeString(dest));
+      if (plausibleRecord(name) && !seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    } catch (error) {
+      // Skip method ids the runtime cannot resolve.
+    }
+  }
+  return names;
+}
+
+// A node may expose both the JSPandaFile and its shared_ptr control block. The
+// description string and the method literal table are used to tell them apart
+// before any runtime call happens.
+function discoverPandaFile(node, key, getRecordName) {
+  for (const profile of FILE_PROFILES) {
+    let jspf;
+    let count;
+    let literals;
+    let fileSize;
+    try {
+      jspf = node.add(NODE_OFFSET).readPointer();
+      if (jspf.isNull() || !readable(jspf)) continue;
+      if (decodeString(jspf.add(profile.desc)) !== key) continue;
+      count = jspf.add(profile.count).readU32();
+      if (count < 1 || count > MAX_METHODS) continue;
+      literals = jspf.add(profile.literals).readPointer();
+      if (literals.isNull() || !readable(literals)) continue;
+      const range = Process.findRangeByAddress(literals);
+      if (range === null || range.size < count * METHOD_LITERAL_SIZE) continue;
+      fileSize = pandaFileSize(jspf);
+    } catch (error) {
+      continue;
+    }
+    let valid = true;
+    for (let i = 0; i < Math.min(count, 64); i++) {
+      let id;
+      try {
+        id = readMethodId(literals, i);
+      } catch (error) {
+        valid = false;
+        break;
+      }
+      if (id === 0 || (fileSize !== 0 && id >= fileSize)) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) continue;
+    if (recordNames(jspf, Math.min(count, 64), literals, getRecordName).length === 0) continue;
+    return { jspf, count, literals, names: recordNames(jspf, count, literals, getRecordName) };
+  }
+  return null;
+}
+
+function currentBundleName(vm) {
+  const lib = arkModule();
+  const getBundleName = new NativeFunction(getExport(lib, SYMBOLS.getBundleName),
+    'pointer', ['pointer', 'pointer']);
+  const buffer = Memory.alloc(64);
+  getBundleName(buffer, vm);
+  return decodeString(buffer);
+}
+
+function currentModuleName(vm) {
+  const lib = arkModule();
+  const getModuleName = new NativeFunction(getExport(lib, SYMBOLS.getModuleName),
+    'pointer', ['pointer', 'pointer']);
+  const buffer = Memory.alloc(64);
+  getModuleName(buffer, vm);
+  return decodeString(buffer);
+}
+
+function modules(vm) {
+  const registry = getInstance();
+  const result = [];
+  const seen = new Set();
+  forEachNode(registry.map, (node, key) => {
+    const match = /\/data\/storage\/el1\/bundle\/([^/]+)\/ets\/modules\.abc$/.exec(key);
+    if (match === null || seen.has(match[1])) return;
+    seen.add(match[1]);
+    result.push(match[1]);
+  });
+  try {
+    const current = currentModuleName(vm);
+    if (typeof current === 'string' && current.length !== 0 && !seen.has(current)) {
+      result.push(current);
+    }
+  } catch (error) {
+    // The current module name is a bonus, not a requirement.
+  }
+  return result;
+}
+
+function records(vm, moduleName) {
+  let target = moduleName;
+  if (target === undefined || target === null) {
+    target = currentModuleName(vm);
+  } else {
+    target = String(target);
+    const slash = target.indexOf('/');
+    if (slash !== -1) target = target.slice(slash + 1);
+  }
+  if (typeof target !== 'string' || target.length === 0) return [];
+  const suffix = `/${target}/ets/modules.abc`;
+  const registry = getInstance();
+  if (!VERIFIED_BUILDS.has(registry.lib.size)) {
+    throw new Error(`Record enumeration is not verified on this runtime build (${registry.lib.size} bytes)`);
+  }
+  const getRecordName = new NativeFunction(getExport(registry.lib, SYMBOLS.getRecordName),
+    'pointer', ['pointer', 'pointer', 'uint32']);
+  let found = null;
+  forEachNode(registry.map, (node, key) => {
+    if (key.indexOf(suffix) === -1) return;
+    found = { node, key };
+    return false;
+  });
+  if (found === null) return [];
+  const discovered = discoverPandaFile(found.node, found.key, getRecordName);
+  if (discovered === null) {
+    throw new Error(`Unable to enumerate records of module ${target}`);
+  }
+  return discovered.names;
+}
+
+module.exports = {
+  arkModule,
+  currentBundleName,
+  currentModuleName,
+  modules,
+  records,
+  decodeString
+};
   }
   };
   var cache = {};
