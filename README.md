@@ -89,6 +89,51 @@ Ark.perform((ark) => {
 `Ark.perform` 返回 Promise；回调在目标 ArkTS 线程上、在一个 handle scope 内执行，
 因此可以直接调用 napi 能力，不需要额外的加锁或调度。
 
+## 如何填写 moduleInfo 与 path
+
+`ark.module(moduleInfo, path)` 的两个参数对应应用包里的两层命名，第一次使用时最容易卡在这里。
+
+### moduleInfo = "<bundleName>/<moduleName>"
+
+- `bundleName`：应用包名，见工程的 `AppScope/app.json5`，例如 `com.example.myapp`
+- `moduleName`：HAP 模块名，见模块的 `module.json5` 里的 `name`，常见是 `entry`
+- 例：包名 `com.h7.sideapp` + 模块 `entry` → `"com.h7.sideapp/entry"`
+
+### path = 模块内的源文件记录路径
+
+等于该 `.ets/.ts` 源文件**相对工程根目录**的路径，去掉扩展名，并把模块目录名放在最前面：
+
+| 源码文件 | path |
+| --- | --- |
+| `entry/src/main/ets/pages/Model.ets` | `entry/src/main/ets/pages/Model` |
+| `entry/src/main/ets/pages/Index.ets` | `entry/src/main/ets/pages/Index` |
+| `library/src/main/ets/utils/Format.ets`（HAR/HSP） | `library/src/main/ets/utils/Format` |
+
+入口 ability 这类记录有时以 HAP 内的布局命名，两种形式都值得先试：
+
+| 运行时日志里出现的 abc | 对应的 path |
+| --- | --- |
+| `.../entry/ets/entryability/EntryAbility.abc` | `entry/ets/entryability/EntryAbility` |
+| 同上（源码形式） | `entry/src/main/ets/entryability/EntryAbility` |
+
+### 不确定时怎么查
+
+1. **源码工程**：`bundleName` 取 `AppScope/app.json5`；`moduleName` 取模块 `module.json5` 的 `name`；
+   `path` 按上面的规则从源文件路径推。页面/普通模块先试 `entry/src/main/ets/...`，ability 再试 `entry/ets/...`。
+2. **已安装应用**：`hdc shell bm dump -n <bundleName>` 可确认包名与模块名；
+   HAP 内 `ets/` 下是编译后的 abc，记录名与源码路径对应。
+3. **运行时日志**：加载时 hilog 会打印实际执行的 abc，例如
+   `execute module buffer with secure memory: /data/storage/el1/bundle/entry/ets/entryability/EntryAbility.abc`，
+   把 `/data/storage/el1/bundle/` 前缀和 `.abc` 后缀去掉就是可用的 path。
+4. **看报错**：加载失败时 `ark.module` 会抛出 `load module <path>: ...` 的错误，里面带有实际尝试的路径，
+   据此调整大小写或前缀即可。
+
+### 限制
+
+- 只能加载**当前应用**的模块；跨应用、系统内部模块不在 `ark.module` 的能力范围内。
+- 目前没有“列出应用全部模块/记录”的接口，调用方需要知道 `moduleInfo` 与 `path`；
+  知道模块后，用 `ark.names(namespace)` 可以枚举该模块的全部导出。
+
 ## API
 
 在 `Ark.perform((ark) => ...)` 的 `ark` 作用域上：
