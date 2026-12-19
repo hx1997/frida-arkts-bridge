@@ -1,4 +1,4 @@
-'use strict';
+"use strict";
 
 const state = require('./state');
 const { bindings } = require('./native');
@@ -8,6 +8,68 @@ const VM_GETTER_NAMES = [
   '_ZNK15ArkNativeEngine17GetEcmaVmCriticalEv',
   '_ZNK15ArkNativeEngine9GetEcmaVmEv'
 ];
+
+// OpenHarmony keeps its main-thread event loop in EventRunner::mainRunner_ and
+// exposes the runner thread id, which stays 0 until EventRunner::Run() starts.
+// ApplicationImpl::PerformAppReady() is called exactly once, right after that,
+// so it is the event-driven counterpart of the same readiness state.
+const EVENT_RUNNER_MODULES = ['libeventhandler.z.so', 'libeventhandler.so'];
+const MAIN_RUNNER_SYMBOL = '_ZN4OHOS10AppExecFwk11EventRunner11mainRunner_E';
+const RUNNER_THREAD_ID_SYMBOL = '_ZN4OHOS10AppExecFwk11EventRunner11GetThreadIdEv';
+const APP_READY_MODULES = ['libappkit_native.z.so', 'libappkit_native.so'];
+const APP_READY_SYMBOL =
+  '_ZN4OHOS10AppExecFwk15ApplicationImpl15PerformAppReadyEv';
+
+const READY_RETRY_LIMIT = 100;
+
+let runnerProbe;
+let readinessHook = null;
+let readinessTimer = null;
+let waitingForRuntime = false;
+let readyRetries = 0;
+
+function findModule(names) {
+  for (const name of names) {
+    try {
+      return Process.getModuleByName(name);
+    } catch (error) {
+    }
+  }
+  return null;
+}
+
+function probeMainRunner() {
+  if (runnerProbe !== undefined) return runnerProbe;
+  runnerProbe = null;
+  try {
+    const module = findModule(EVENT_RUNNER_MODULES);
+    if (module !== null) {
+      runnerProbe = {
+        mainRunner: module.getExportByName(MAIN_RUNNER_SYMBOL),
+        getThreadId: new NativeFunction(
+          module.getExportByName(RUNNER_THREAD_ID_SYMBOL), 'ulong', ['pointer'])
+      };
+    }
+  } catch (error) {
+    runnerProbe = null;
+  }
+  return runnerProbe;
+}
+
+// True once the ArkTS main loop is running. The pre-spawn engine has a runner
+// whose thread id is still 0, and creating a thread-safe function for it
+// leaves the callback on a loop that is replaced when the app really starts.
+function isRuntimeRunning() {
+  const probe = probeMainRunner();
+  if (probe === null) return true;
+  try {
+    const runner = probe.mainRunner.readPointer();
+    if (runner.isNull()) return false;
+    return probe.getThreadId(runner).toNumber() !== 0;
+  } catch (error) {
+    return true;
+  }
+}
 
 function engineMethod(names) {
   for (const name of names) {
@@ -133,6 +195,83 @@ function trySniffedStart() {
   }
 }
 
+function schedulePending() {
+  if (state.tsfn === null) return;
+  if (state.running) return;
+  check(bindings.callThreadsafeFunction(state.tsfn, ptr(0), 0),
+    'schedule ArkTS work');
+}
+
+function stopWaiting() {
+  waitingForRuntime = false;
+  if (readinessHook !== null) {
+    try {
+      readinessHook.detach();
+    } catch (error) {
+    }
+    readinessHook = null;
+  }
+  if (readinessTimer !== null) {
+    clearInterval(readinessTimer);
+    readinessTimer = null;
+  }
+}
+
+function failToStart() {
+  stopWaiting();
+  rejectPending(new Error('Unable to locate the ArkTS runtime environment'));
+}
+
+// ApplicationImpl::PerformAppReady() fires exactly once, after the main loop has
+// started and the runtime is fully initialised. If the env is not published
+// yet, retry briefly instead of rejecting the queued work.
+function markRuntimeReady() {
+  stopWaiting();
+  readyRetries = 0;
+  waitingForRuntime = true;
+  const tick = function () {
+    readyRetries++;
+    if (trySniffedStart()) {
+      stopWaiting();
+      try {
+        schedulePending();
+      } catch (error) {
+        rejectPending(error);
+      }
+      return;
+    }
+    if (state.sniffDisabled || readyRetries >= READY_RETRY_LIMIT) failToStart();
+  };
+  tick();
+  if (waitingForRuntime) readinessTimer = setInterval(tick, 50);
+}
+
+// Called from ApplicationImpl::PerformAppReady(), which runs exactly once after
+// the main loop starts; the polling timer only covers builds where that symbol
+// or the runner state is unavailable.
+function waitForRuntime() {
+  if (waitingForRuntime) return;
+  waitingForRuntime = true;
+
+  const appkit = findModule(APP_READY_MODULES);
+  if (appkit !== null) {
+    try {
+      readinessHook = Interceptor.attach(appkit.getExportByName(APP_READY_SYMBOL), {
+        onEnter() {
+          markRuntimeReady();
+        }
+      });
+    } catch (error) {
+      readinessHook = null;
+    }
+  }
+
+  const fallback = function () {
+    if (isRuntimeRunning()) markRuntimeReady();
+  };
+  readinessTimer = setInterval(fallback, readinessHook === null ? 50 : 1000);
+}
+
 function perform(callback) {
   return new Promise((resolve, reject) => {
     if (state.disposed) {
@@ -146,16 +285,17 @@ function perform(callback) {
     const task = { callback, resolve, reject };
     state.pending.push(task);
     try {
-      if (state.tsfn === null && !trySniffedStart()) {
-        const index = state.pending.indexOf(task);
-        if (index !== -1) state.pending.splice(index, 1);
-        reject(new Error('Unable to locate the ArkTS runtime environment'));
-        return;
+      if (state.tsfn === null) {
+        if (waitingForRuntime) return;
+        if (!isRuntimeRunning()) {
+          waitForRuntime();
+          return;
+        }
+        if (!trySniffedStart()) {
+          throw new Error('Unable to locate the ArkTS runtime environment');
+        }
       }
-      if (!state.running) {
-        check(bindings.callThreadsafeFunction(state.tsfn, ptr(0), 0),
-          'schedule ArkTS work');
-      }
+      schedulePending();
     } catch (error) {
       const index = state.pending.indexOf(task);
       if (index !== -1) state.pending.splice(index, 1);
@@ -166,8 +306,20 @@ function perform(callback) {
 
 function dispose() {
   return new Promise((resolve, reject) => {
+    if (state.disposed) {
+      reject(new Error('Ark bridge has been disposed'));
+      return;
+    }
+    if (state.tsfn === null && waitingForRuntime) {
+      stopWaiting();
+      state.disposed = true;
+      rejectPending(new Error('Ark bridge has been disposed'));
+      resolve();
+      return;
+    }
     perform(() => {
       if (state.hooks.size !== 0) throw new Error('Restore hooks before disposing');
+      stopWaiting();
       state.disposed = true;
       rejectPending(new Error('Ark bridge has been disposed'));
       if (state.tsfn !== null) {
@@ -186,7 +338,8 @@ function describe() {
     env: state.env === null ? null : state.env.toString(),
     vm: state.vm === null ? null : state.vm.toString(),
     hooks: state.hooks.size,
-    pending: state.pending.length
+    pending: state.pending.length,
+    waiting: waitingForRuntime
   };
 }
 
