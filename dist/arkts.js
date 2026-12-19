@@ -42,16 +42,31 @@ function records(moduleName) {
   return enumerate.records(undefined, moduleName);
 }
 
+function retain(value) {
+  if (value instanceof ArkReference) return value;
+  throw new TypeError('Ark.retain expects an ArkTS reference');
+}
+
 const Ark = {
   version: VERSION,
   perform: scheduler.perform,
+  performNow: scheduler.performNow,
+  isMainThread: scheduler.isMainThread,
   dispose: scheduler.dispose,
   describe: scheduler.describe,
+  retain,
   Reference: ArkReference,
   runtime: 'arkts',
   modules,
   records
 };
+
+Object.defineProperty(Ark, 'available', {
+  enumerable: true,
+  get() {
+    return state.env !== null && state.vm !== null;
+  }
+});
 
 globalThis.Ark = Ark;
 
@@ -72,6 +87,7 @@ module.exports = {
   envCleanupHook: null,
   sniffDisabled: false,
   running: false,
+  mainThreadId: null,
   disposed: false,
   pending: [],
   hooks: new Set(),
@@ -486,6 +502,7 @@ function run(env, threadId) {
   }
   state.env = env;
   state.vm = vm;
+  state.mainThreadId = Process.getCurrentThreadId();
 
   const scope = out(slot => bindings.openScope(env, slot), 'open handle scope');
   state.running = true;
@@ -687,6 +704,39 @@ function perform(callback) {
   });
 }
 
+function isMainThread() {
+  return state.mainThreadId !== null &&
+    Process.getCurrentThreadId() === state.mainThreadId;
+}
+
+// Synchronous counterpart of perform for code that already runs on the ArkTS
+// thread, i.e. inside a perform callback or an ArkTS hook callback.
+function performNow(callback) {
+  if (state.disposed) throw new Error('Ark bridge has been disposed');
+  if (typeof callback !== 'function') {
+    throw new TypeError('Ark.performNow expects a function');
+  }
+  if (state.running) {
+    if (!isMainThread()) {
+      throw new Error('Ark.performNow must be called on the ArkTS thread');
+    }
+    return callback(state.contextFactory(state.env, state.vm,
+      Process.getCurrentThreadId()));
+  }
+  if (state.env === null || state.vm === null || !isMainThread()) {
+    throw new Error('Ark.performNow must be called on the ArkTS thread');
+  }
+  const env = state.env;
+  const vm = state.vm;
+  const threadId = Process.getCurrentThreadId();
+  const scope = out(slot => bindings.openScope(env, slot), 'open handle scope');
+  try {
+    return callback(state.contextFactory(env, vm, threadId));
+  } finally {
+    check(bindings.closeScope(env, scope), 'close handle scope');
+  }
+}
+
 function dispose() {
   return new Promise((resolve, reject) => {
     if (state.disposed) {
@@ -722,11 +772,15 @@ function describe() {
     vm: state.vm === null ? null : state.vm.toString(),
     hooks: state.hooks.size,
     pending: state.pending.length,
-    waiting: waitingForRuntime
+    waiting: waitingForRuntime,
+    running: state.running,
+    mainThread: state.mainThreadId
   };
 }
 
-module.exports = { perform, dispose, describe, dispatch, vmFromEnv };
+module.exports = {
+  perform, performNow, isMainThread, dispose, describe, dispatch, vmFromEnv
+};
 
   },
   "scope.js": function (module, exports, require) {
@@ -972,6 +1026,11 @@ function context(env, vm, threadId) {
     },
 
     cast(value) {
+      return value instanceof ArkReference ? value :
+        new ArkReference(env, toValue(env, value));
+    },
+
+    retain(value) {
       return value instanceof ArkReference ? value :
         new ArkReference(env, toValue(env, value));
     },

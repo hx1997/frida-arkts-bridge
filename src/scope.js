@@ -244,6 +244,11 @@ function context(env, vm, threadId) {
         new ArkReference(env, toValue(env, value));
     },
 
+    retain(value) {
+      return value instanceof ArkReference ? value :
+        new ArkReference(env, toValue(env, value));
+    },
+
     names(object) {
       // Module namespaces expose their exports only through the enumerable
       // property API; napi_get_all_property_names reports none of them.

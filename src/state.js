@@ -11,6 +11,7 @@ module.exports = {
   envCleanupHook: null,
   sniffDisabled: false,
   running: false,
+  mainThreadId: null,
   disposed: false,
   pending: [],
   hooks: new Set(),

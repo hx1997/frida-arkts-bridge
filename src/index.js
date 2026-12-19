@@ -37,16 +37,31 @@ function records(moduleName) {
   return enumerate.records(undefined, moduleName);
 }
 
+function retain(value) {
+  if (value instanceof ArkReference) return value;
+  throw new TypeError('Ark.retain expects an ArkTS reference');
+}
+
 const Ark = {
   version: VERSION,
   perform: scheduler.perform,
+  performNow: scheduler.performNow,
+  isMainThread: scheduler.isMainThread,
   dispose: scheduler.dispose,
   describe: scheduler.describe,
+  retain,
   Reference: ArkReference,
   runtime: 'arkts',
   modules,
   records
 };
+
+Object.defineProperty(Ark, 'available', {
+  enumerable: true,
+  get() {
+    return state.env !== null && state.vm !== null;
+  }
+});
 
 globalThis.Ark = Ark;
 
