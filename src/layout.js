@@ -1,5 +1,7 @@
 'use strict';
 
+const { snapshot } = require('./memory');
+
 // JSFunction layout knowledge.
 //
 // A JSFunction keeps its Method pointer and a cached code entry side by side,
@@ -21,14 +23,16 @@ const SCAN_END = 96;
 
 const layouts = new Map();
 
-function probe(object, methodOffset) {
+function probe(fields, methodOffset) {
   try {
-    const method = object.add(methodOffset).readPointer();
+    const method = fields.add(methodOffset).readPointer();
     if (method.isNull() || !method.and(7).equals(ptr(0))) return null;
-    const entry = object.add(methodOffset + Process.pointerSize).readPointer();
-    if (entry.isNull() || !method.add(MIRROR_FIELD).readPointer().equals(entry)) return null;
+    const methodFields = snapshot(method, MIRROR_FIELD + Process.pointerSize);
+    const entry = fields.add(methodOffset + Process.pointerSize).readPointer();
+    if (entry.isNull()) return null;
+    if (!methodFields.add(MIRROR_FIELD).readPointer().equals(entry)) return null;
     // A Method is a heap object, so its class word is a tagged pointer.
-    const classWord = method.readPointer();
+    const classWord = methodFields.readPointer();
     if (classWord.isNull()) return null;
     return { method, entry };
   } catch (error) {
@@ -37,21 +41,27 @@ function probe(object, methodOffset) {
 }
 
 function stillValid(layout) {
-  const match = probe(layout.object, layout.methodOffset);
-  return match !== null;
+  try {
+    const fields = snapshot(layout.object, layout.methodOffset + Process.pointerSize * 2);
+    return probe(fields, layout.methodOffset) !== null;
+  } catch (error) {
+    return false;
+  }
 }
 
 function functionLayout(handle) {
   const object = handle.readPointer();
+
   const cached = layouts.get(object.toString());
   if (cached !== undefined) {
     if (stillValid(cached)) return cached;
     layouts.delete(object.toString());
   }
 
+  const fields = snapshot(object, SCAN_END + Process.pointerSize * 2);
   const matches = [];
   for (let offset = SCAN_START; offset <= SCAN_END; offset += Process.pointerSize) {
-    if (probe(object, offset) !== null) matches.push(offset);
+    if (probe(fields, offset) !== null) matches.push(offset);
   }
   if (matches.length !== 1) {
     throw new Error(`Unable to locate the JSFunction method slots ` +
@@ -62,14 +72,16 @@ function functionLayout(handle) {
     methodOffset: matches[0],
     copySize: matches[0] + METHOD_TAIL
   };
+  snapshot(object, layout.copySize);
   layouts.set(object.toString(), layout);
   return layout;
 }
 
 function snapshotWords(source, size) {
+  const fields = snapshot(source, size);
   const words = [];
   for (let offset = 0; offset < size; offset += Process.pointerSize) {
-    words.push(source.add(offset).readPointer());
+    words.push(fields.add(offset).readPointer());
   }
   return words;
 }

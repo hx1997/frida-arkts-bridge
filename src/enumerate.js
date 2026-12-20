@@ -1,5 +1,7 @@
 'use strict';
 
+const { snapshot } = require('./memory');
+
 // Runtime discovery of ArkTS modules and record names.
 //
 // No abc parsing happens here. Module names come from the descriptions the
@@ -47,24 +49,19 @@ function arkModule() {
   }
 }
 
-function readable(address) {
-  try {
-    address.readPointer();
-    return true;
-  } catch (error) {
-    return false;
-  }
-}
-
 // libc++ string with an empty allocator: short strings inline, long strings
 // with capacity/size/data at +0/+8/+16.
 function decodeString(address) {
-  const sizeByte = address.readU8();
+  const header = snapshot(address, 24);
+  const sizeByte = header.readU8();
   if ((sizeByte & 1) !== 0) {
-    const size = address.add(8).readU32();
-    return address.add(16).readPointer().readUtf8String(Math.min(size, 512));
+    const length = Math.min(header.add(8).readU32(), 512);
+    if (length === 0) return '';
+    return snapshot(header.add(16).readPointer(), length).readUtf8String(length);
   }
-  return address.add(1).readUtf8String(Math.min(sizeByte >> 1, 512));
+  const length = sizeByte >> 1;
+  if (length > 22) throw new Error('Invalid short string length');
+  return header.add(1).readUtf8String(length);
 }
 
 function plausibleKey(text) {
@@ -92,14 +89,15 @@ function nodeKey(node) {
 
 function findManagerMap(manager) {
   const candidates = [];
+  const fields = snapshot(manager, 296);
   for (let offset = 8; offset <= 264; offset += 8) {
     try {
-      const bucket = manager.add(offset).readPointer();
-      if (bucket.isNull() || !readable(bucket)) continue;
-      const count = manager.add(offset + 8).readU64().toNumber();
-      const first = manager.add(offset + 16).readPointer();
-      if (first.isNull() || !readable(first)) continue;
-      const size = manager.add(offset + 24).readU64().toNumber();
+      const bucket = fields.add(offset).readPointer();
+      if (bucket.isNull()) continue;
+      const count = fields.add(offset + 8).readU64().toNumber();
+      const first = fields.add(offset + 16).readPointer();
+      if (first.isNull()) continue;
+      const size = fields.add(offset + 24).readU64().toNumber();
       if (!(count >= 8 && count <= 1 << 20) || size > count) continue;
       const key = nodeKey(first);
       if (key === null) continue;
@@ -117,9 +115,10 @@ function findManagerMap(manager) {
 function forEachNode(map, callback) {
   let node = map.first;
   for (let i = 0; i < map.count && !node.isNull(); i++) {
+    const next = snapshot(node, Process.pointerSize).readPointer();
     const key = nodeKey(node);
     if (key !== null && callback(node, key) === false) return;
-    node = node.readPointer();
+    node = next;
   }
 }
 
@@ -140,22 +139,19 @@ function getInstance() {
 // The abc file is mapped from disk, so its PANDA header gives the exact range
 // the method literal table has to live in.
 function pandaFileRange(jspf) {
-  let file;
-  try {
-    file = jspf.readPointer();
-  } catch (error) {
-    return null;
-  }
+  const file = snapshot(jspf, Process.pointerSize).readPointer();
+  const fields = snapshot(file, 0x108);
   for (let offset = 0; offset <= 0x100; offset += 8) {
     try {
-      const base = file.add(offset).readPointer();
+      const base = fields.add(offset).readPointer();
       if (base.isNull()) continue;
-      if (base.readU32() === 0x444e4150) {
-        const size = base.add(16).readU32();
+      const header = snapshot(base, 24);
+      if (header.readU32() === 0x444e4150) {
+        const size = header.add(16).readU32();
         if (size !== 0) return { base, size };
       }
     } catch (error) {
-      // Not the mapped header.
+      // This candidate does not point to a PANDA header.
     }
   }
   return null;
@@ -211,15 +207,14 @@ function discoverPandaFile(node, key, getRecordName) {
     let literals;
     let fileSize;
     try {
-      jspf = node.add(NODE_OFFSET).readPointer();
-      if (jspf.isNull() || !readable(jspf)) continue;
-      if (decodeString(jspf.add(profile.desc)) !== key) continue;
-      count = jspf.add(profile.count).readU32();
+      const nodeFields = snapshot(node, NODE_OFFSET + Process.pointerSize);
+      jspf = nodeFields.add(NODE_OFFSET).readPointer();
+      const fields = snapshot(jspf, 520);
+      if (decodeString(fields.add(profile.desc)) !== key) continue;
+      count = fields.add(profile.count).readU32();
       if (count < 1 || count > MAX_METHODS) continue;
-      literals = jspf.add(profile.literals).readPointer();
-      if (literals.isNull() || !readable(literals)) continue;
-      const range = Process.findRangeByAddress(literals);
-      if (range === null || range.size < count * METHOD_LITERAL_SIZE) continue;
+      literals = fields.add(profile.literals).readPointer();
+      literals = snapshot(literals, Math.min(count, 20000) * METHOD_LITERAL_SIZE);
       const pandaFile = pandaFileRange(jspf);
       if (pandaFile === null) continue;
       if (pandaFile.size < count * METHOD_LITERAL_SIZE) continue;
