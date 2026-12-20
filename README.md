@@ -65,7 +65,7 @@ appspawn 预加载并重启 appspawn：
 
 ```bash
 hdc shell param set persist.appspawn.preload false
-hdc shell "kill -9 $(pidof appspawn)"
+hdc shell 'kill -9 $(pidof appspawn)'
 ```
 
 之后就可以 spawn：
@@ -76,6 +76,9 @@ frida -H 127.0.0.1:37052 -f com.example.app -l dist/arkts.js
 
 spawn 时脚本加载阶段运行时可能还没就绪，`Ark.perform` 会自动排队，等 ArkTS
 主循环启动后再执行，不需要在脚本里手动等待。
+
+已在 6.0 / 7.0 x86_64 模拟器验证 frida-server attach、spawn，
+在 arm64 真机验证 Gadget attach。
 
 ### 方式二：作为 Gadget 脚本
 
@@ -275,12 +278,13 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 
 ## 版本自适应
 
-桥接不绑定固定偏移：
+桥接会探测并校验已适配的布局，仍依赖部分运行时内部结构：
 
 - **JSFunction 布局**：在 8..96 字节范围内按指针对齐扫描。
   普通函数通过 `Method` 与对象入口的镜像关系定位；对 NAPI native 函数，校验
   Method 的 native 标志、函数的 NAPI 调用标志和可执行入口。
-  拷贝长度由 `Method` 偏移 + 48 字节（CodeEntry…HomeObject）推出。
+  hook 保留原函数对象的布局，只替换调用所需的字段；原函数通过运行时克隆保留，
+  完整克隆大小由 HClass 确定。
   `getCurrentTime` 已在 6.0 / 7.0 模拟器及 arm64 真机验证 hook、调用原实现和 restore。
 - **函数克隆**：通过运行时调试符号调用 `ObjectFactory::CloneJSFunction`，按原 HClass
   分配完整函数对象。构造适配同时使用对应 FunctionKind 的只读 native Method；
@@ -311,7 +315,8 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | 可调用 Proxy | 尚未支持；空 handler 包装函数的样本在两个模拟器均被布局校验拒绝 |
 | 特殊内建函数 | 尚未通用适配；`Math.abs`、`Array` 构造函数的样本被布局校验拒绝 |
 | getter/setter | 当前接口未提供访问器选择；按属性名 hook 会读取属性值。通过属性描述符取得的原生 `__proto__` getter/setter 也被布局校验拒绝；应用自定义访问器函数尚未验证 |
-| 构造调用 `new` | 支持已验证函数布局的构造 hook，保留 `new.target`、原型及静态属性；特殊内建构造函数仍受上行限制 |
+| 构造调用 `new` | 支持已验证函数布局的构造 hook，保留 `new.target`、原型及静态属性；桥接侧用 `ark.construct()` 触发构造。特殊内建构造函数仍未通用适配 |
+| 返回 Promise 的函数 | 在上述已支持的函数类型范围内支持 hook；Promise 双向自动转换，替换回调也可以是 async 函数 |
 
 系统模块导出可能是 ArkTS 包装函数、NAPI native 函数或其他 callable 类型，支持范围应按
 具体函数判断。
@@ -319,7 +324,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 ### 其他限制
 
 - AOT 编译器若把被调方法内联进调用者，改写被调函数入口不会生效；需要改为 deopt 调用者
-- hook 保留原函数对象形状，只替换经验证的分派字段；只对经过函数入口的调用生效
+- hook 保留原函数对象形状，只替换经验证的调用字段；只对经过函数入口的调用生效
 - `ark.modules()` 只能看到运行时**已经加载**的 pandafile（以及当前模块），
   未加载模块不在运行时里；完整模块列表需要 BMS/安装信息，不属于本桥接范围
 - `Ark.performNow()` 只能在 ArkTS 线程上调用（perform 回调或 ArkTS hook 回调内），
