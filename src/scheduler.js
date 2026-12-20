@@ -356,13 +356,22 @@ function dispose() {
       stopWaiting();
       state.disposed = true;
       rejectPending(new Error('Ark bridge has been disposed'));
-      if (state.tsfn !== null) {
-        check(bindings.releaseThreadsafeFunction(state.tsfn, 0),
-          'release thread-safe function');
-        state.tsfn = null;
-      }
-      // Keep the callback alive until the released function has returned.
-      setTimeout(resolve, 0);
+      // Releasing the thread-safe function from inside its own callback makes
+      // the runtime free the async work while ProcessAsyncHandle() still has
+      // frames on the stack, which crashes. Hand the release to the Frida
+      // thread and give the callback time to unwind first.
+      const tsfn = state.tsfn;
+      state.tsfn = null;
+      setTimeout(() => {
+        if (tsfn !== null) {
+          try {
+            check(bindings.releaseThreadsafeFunction(tsfn, 0),
+              'release thread-safe function');
+          } catch (error) {
+          }
+        }
+        resolve();
+      }, 50);
     }).catch(reject);
   });
 }
