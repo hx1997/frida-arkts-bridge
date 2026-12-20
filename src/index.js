@@ -1,8 +1,9 @@
 'use strict';
 
 // Entry point of the bundle. Everything ArkTS-specific is reachable from the
-// `ark` scope handed to Ark.perform callbacks; the global object only holds
-// the scheduling and lifecycle API, mirroring frida-java-bridge.
+// `ark` scope handed to Ark.perform callbacks; the global object holds the
+// scheduling and lifecycle API, plus an `ark` template that only exists so the
+// REPL can complete `ark.` (the real scope is the callback parameter).
 //
 //   Ark.perform((ark) => {
 //     const Model = ark.module('com.example/entry', 'entry/src/main/ets/pages/Model');
@@ -89,6 +90,25 @@ Object.defineProperty(Ark, 'available', {
 });
 
 globalThis.Ark = Ark;
+
+// Frida's REPL resolves the identifier before a dot in the script's global
+// scope, so a callback parameter such as `ark` cannot be completed there.
+// Expose a template with the same members; the real scope is still the
+// parameter handed to Ark.perform, and calls through this one fail fast.
+const arkTemplate = createScope(null, null, 0);
+for (const name of Object.keys(arkTemplate)) {
+  if (typeof arkTemplate[name] === 'function') {
+    arkTemplate[name] = function () {
+      throw new Error('ark is only available inside Ark.perform()');
+    };
+  }
+}
+Object.defineProperty(globalThis, 'ark', {
+  configurable: true,
+  enumerable: false,
+  writable: true,
+  value: arkTemplate
+});
 
 // Keep the module consumable by a bundler as well as by a plain script load.
 if (typeof module !== 'undefined' && module.exports) module.exports = Ark;
