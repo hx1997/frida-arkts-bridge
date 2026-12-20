@@ -9,8 +9,9 @@ const { snapshot } = require('./memory');
 // a native Method and keep their callback entry on the function itself.
 // Cached references dispatch through exactly
 // these slots, so rewriting them redirects calls that never look the property
-// up again. A napi function fills the same object layout, so its state can be
-// transplanted onto the target and copied back for restore.
+// up again. Dispatch fields share a base layout with NAPI functions. The
+// original HClass and allocation shape remain intact; a runtime-allocated
+// clone retains the complete original function for callOriginal and restore.
 //
 // The absolute offset of the Method pointer differs between runtime versions
 // (24 on 6.0, 32 on 7.0), but the fields that follow it are fixed relative to

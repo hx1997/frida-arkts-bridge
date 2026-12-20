@@ -6,8 +6,9 @@ const { check, out } = require('./errors');
 const {
   argumentsArray, toValue, fromValue, ArkReference
 } = require('./values');
-const { functionLayout, snapshotWords, restoreWords, copyWords } = require('./layout');
+const { functionLayout } = require('./layout');
 const deopt = require('./deopt');
+const hooks = require('./hook');
 const enumerate = require('./enumerate');
 const backtrace = require('./backtrace');
 
@@ -67,8 +68,6 @@ function context(env, vm, threadId) {
     return methods;
   }
 
-  const hookedObjects = new Set();
-
   function load(path, moduleInfo) {
     return out(slot => bindings.loadModule(env,
       Memory.allocUtf8String(path), Memory.allocUtf8String(moduleInfo), slot),
@@ -76,97 +75,7 @@ function context(env, vm, threadId) {
   }
 
   function hook(receiver, name, replacement) {
-    const originalValue = property(receiver, name);
-    const wasOwn = hasOwn(receiver, name);
-    const key = Memory.allocUtf8String(name);
-    const layout = functionLayout(toValue(env, originalValue));
-    if (hookedObjects.has(layout.object.toString())) {
-      throw new Error(`${name} is already hooked`);
-    }
-    const target = new ArkReference(env, toValue(env, receiver));
-    const original = new ArkReference(env, originalValue);
-    hookedObjects.add(layout.object.toString());
-    const originalWords = snapshotWords(layout.object, layout.copySize);
-
-    const callback = new NativeCallback((callEnv, info) => {
-      try {
-        const count = Memory.alloc(Process.pointerSize);
-        count.writeU64(0);
-        check(bindings.getCallbackInfo(callEnv, info, count, ptr(0), ptr(0), ptr(0)),
-          'argument count');
-
-        const length = count.readU64().toNumber();
-        const argv = Memory.alloc(Math.max(length, 1) * Process.pointerSize);
-        const thisArg = Memory.alloc(Process.pointerSize);
-        count.writeU64(length);
-        check(bindings.getCallbackInfo(callEnv, info, count, argv, thisArg, ptr(0)),
-          'callback arguments');
-
-        const rawArgs = [];
-        for (let i = 0; i < length; i++) {
-          rawArgs.push(argv.add(i * Process.pointerSize).readPointer());
-        }
-        const args = rawArgs.map(value => fromValue(callEnv, value));
-        const self = thisArg.readPointer();
-        // The clone holds the original state under a separate object, so
-        // calling it never disturbs the object that is being called.
-        const callOriginal = (...newArgs) => {
-          const actual = newArgs.length === 0 ? rawArgs : newArgs;
-          const values = actual.length === 0
-            ? Memory.alloc(Process.pointerSize)
-            : argumentsArray(callEnv, actual);
-          const result = out(slot => bindings.callFunction(callEnv, self,
-            clone.value(callEnv), actual.length, values, slot),
-          `call original ${name}`);
-          return fromValue(callEnv, result);
-        };
-
-        return toValue(callEnv, replacement({
-          env: callEnv,
-          receiver: self,
-          args,
-          callOriginal
-        }));
-      } catch (error) {
-        console.error(`ArkTS hook ${name}:`, error.stack || error);
-        bindings.throwError(callEnv, ptr(0),
-          Memory.allocUtf8String(String(error.message || error)));
-        return ptr(0);
-      }
-    }, 'pointer', ['pointer', 'pointer']);
-
-    const functionValue = out(slot => bindings.createFunction(env, key, utf8Length(name),
-      callback, ptr(0), slot), `create hook ${name}`);
-    // Own methods preserve their descriptor and function identity.
-    if (!wasOwn) {
-      check(bindings.setProperty(env, target.value(env), key, functionValue),
-        `hook ${name}`);
-    }
-
-    const cloneCallback = new NativeCallback((callEnv, info) => ptr(0),
-      'pointer', ['pointer', 'pointer']);
-    const cloneValue = out(slot => bindings.createFunction(env, key, utf8Length(name),
-      cloneCallback, ptr(0), slot), `create ${name} clone`);
-    restoreWords(toValue(env, cloneValue).readPointer(), originalWords);
-    const clone = new ArkReference(env, cloneValue);
-
-    copyWords(layout.object, toValue(env, functionValue).readPointer(), layout.copySize);
-
-    const handle = {
-      restore() {
-        return state.perform(ark => {
-          restoreWords(layout.object, originalWords);
-          hookedObjects.delete(layout.object.toString());
-          if (!wasOwn) ark.delete(target, name);
-        })
-          .then(() => Promise.all([target.release(), original.release(),
-            clone.release()]))
-          .then(() => state.hooks.delete(handle));
-      },
-      callback
-    };
-    state.hooks.add(handle);
-    return handle;
+    return hooks.install(env, vm, receiver, name, replacement);
   }
 
   function hasOwn(receiver, name) {

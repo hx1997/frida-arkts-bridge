@@ -3,6 +3,9 @@
 const state = require('./state');
 const { bindings } = require('./native');
 const { check, out } = require('./errors');
+const promises = require('./promise');
+const values = require('./values');
+const hooks = require('./hook');
 
 const VM_GETTER_NAMES = [
   '_ZNK15ArkNativeEngine17GetEcmaVmCriticalEv',
@@ -27,6 +30,7 @@ let readinessHook = null;
 let readinessTimer = null;
 let waitingForRuntime = false;
 let readyRetries = 0;
+let disposal = null;
 
 function findModule(names) {
   for (const name of names) {
@@ -141,8 +145,15 @@ function startLoop(env) {
   vmFromEnv(env);
 
   const dispatchCallback = new NativeCallback(function (envPointer, jsCallback, context, data) {
+    if (envPointer.isNull() || state.disposed) return;
     dispatch(envPointer, Process.getCurrentThreadId());
   }, 'void', ['pointer', 'pointer', 'pointer', 'pointer']);
+
+  state.finalized = new Promise(resolve => {
+    state.finalizeCallback = new NativeCallback(() => {
+      setImmediate(resolve);
+    }, 'void', ['pointer', 'pointer', 'pointer']);
+  });
 
   const name = Memory.allocUtf8String('arkts-bridge');
   const resourceSlot = Memory.alloc(Process.pointerSize);
@@ -150,12 +161,16 @@ function startLoop(env) {
 
   const tsfnSlot = Memory.alloc(Process.pointerSize);
   check(bindings.createThreadsafeFunction(env, ptr(0), ptr(0),
-    resourceSlot.readPointer(), 0, 1, ptr(0), ptr(0), ptr(0), dispatchCallback,
+    resourceSlot.readPointer(), 0, 1, ptr(0), state.finalizeCallback, ptr(0), dispatchCallback,
     tsfnSlot), 'create thread-safe function');
 
   state.tsfn = tsfnSlot.readPointer();
   state.dispatchCallback = dispatchCallback;
   state.envCleanupHook = new NativeCallback(function () {
+    state.disposed = true;
+    hooks.disposeCalls(false);
+    promises.dispose(false);
+    values.dispose(false);
     state.env = null;
     state.vm = null;
     state.tsfn = null;
@@ -164,6 +179,20 @@ function startLoop(env) {
   }, 'void', ['pointer']);
   check(bindings.addEnvCleanupHook(env, state.envCleanupHook, ptr(0)),
     'register env cleanup hook');
+
+  // Normal unload/detach must revoke Ark-held callbacks before GumJS frees
+  // their executable closures. Pin only for cleanup, never for pending work.
+  Script.bindWeak(state, () => {
+    if (state.disposed && disposal === null) return;
+    Script.pin();
+    const cleanup = disposal !== null ? disposal :
+      Promise.all([...state.hooks].map(hook => hook.restore())).then(dispose);
+    cleanup.then(() => Script.unpin(), error => {
+      // Keep the script alive if native cleanup failed: freeing callbacks
+      // while Ark can still reach them would leave dangling entrypoints.
+      console.error('Ark bridge unload cleanup failed:', error);
+    });
+  });
 }
 
 // The runtime keeps its main-thread engine in a process-global slot, so the
@@ -339,7 +368,8 @@ function performNow(callback) {
 }
 
 function dispose() {
-  return new Promise((resolve, reject) => {
+  if (disposal !== null) return disposal;
+  disposal = new Promise((resolve, reject) => {
     if (state.disposed) {
       reject(new Error('Ark bridge has been disposed'));
       return;
@@ -353,27 +383,30 @@ function dispose() {
     }
     perform(() => {
       if (state.hooks.size !== 0) throw new Error('Restore hooks before disposing');
+      hooks.disposeCalls();
+      promises.dispose();
+      values.dispose();
+      check(bindings.removeEnvCleanupHook(state.env, state.envCleanupHook, ptr(0)), 'remove env cleanup hook');
       stopWaiting();
       state.disposed = true;
       rejectPending(new Error('Ark bridge has been disposed'));
-      // Releasing the thread-safe function from inside its own callback makes
-      // the runtime free the async work while ProcessAsyncHandle() still has
-      // frames on the stack, which crashes. Hand the release to the Frida
-      // thread and give the callback time to unwind first.
       const tsfn = state.tsfn;
       state.tsfn = null;
-      setTimeout(() => {
-        if (tsfn !== null) {
-          try {
-            check(bindings.releaseThreadsafeFunction(tsfn, 0),
-              'release thread-safe function');
-          } catch (error) {
-          }
+      // Let the dispatch callback return before releasing its TSFN. The
+      // finalizer, rather than a timeout, acknowledges native teardown.
+      setImmediate(() => {
+        try {
+          check(bindings.releaseThreadsafeFunction(tsfn, 0), 'release thread-safe function');
+        } catch (error) {
+          reject(error);
         }
-        resolve();
-      }, 50);
-    }).catch(reject);
+      });
+    }).then(() => state.finalized).then(resolve, reject);
+  }).catch(error => {
+    disposal = null;
+    throw error;
   });
+  return disposal;
 }
 
 function describe() {

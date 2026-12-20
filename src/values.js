@@ -3,6 +3,11 @@
 const state = require('./state');
 const { bindings, utf8Length } = require('./native');
 const { check, out } = require('./errors');
+const promises = require('./promise');
+
+const errorTypes = { Error, TypeError, RangeError, ReferenceError, SyntaxError, URIError, EvalError, AggregateError };
+const errorOrigins = new WeakMap();
+const errorReferences = new Map();
 
 function argumentsArray(env, values) {
   if (values.length === 0) return ptr(0);
@@ -16,6 +21,26 @@ function argumentsArray(env, values) {
 function toValue(env, value) {
   if (value instanceof ArkReference) return value.value(env);
   if (value instanceof NativePointer) return value;
+  if (value instanceof Promise) return promises.toArk(env, value);
+  if (value instanceof Error) {
+    const original = errorOrigins.get(value);
+    if (original !== undefined && original.ref !== null) return original.value(env);
+    const name = value.constructor.name;
+    const type = Object.hasOwn(errorTypes, name) ? name : 'Error';
+    const global = out(slot => bindings.getGlobal(env, slot), 'global');
+    const constructor = out(slot => bindings.getProperty(env, global,
+      Memory.allocUtf8String(type), slot), 'error constructor');
+    const args = type === 'AggregateError' ? [value.errors, value.message] : [value.message];
+    const error = out(slot => bindings.newInstance(env, constructor, args.length,
+      argumentsArray(env, args), slot), 'create error');
+    for (const name of ['name', 'stack', 'code', 'cause']) {
+      if (value[name] !== undefined) {
+        check(bindings.setProperty(env, error, Memory.allocUtf8String(name),
+          toValue(env, value[name])), 'error ' + name);
+      }
+    }
+    return error;
+  }
   if (value === undefined) return out(slot => bindings.getUndefined(env, slot), 'undefined');
   if (value === null) return out(slot => bindings.getNull(env, slot), 'null');
   if (typeof value === 'boolean') {
@@ -71,6 +96,11 @@ function fromValue(env, value) {
       return result.readU8() !== 0;
     }
     case 6: {
+      const flag = Memory.alloc(1);
+      check(bindings.isPromise(env, value, flag), 'is promise');
+      if (flag.readU8() !== 0) return promises.fromArk(env, value);
+      check(bindings.isError(env, value, flag), 'is error');
+      if (flag.readU8() !== 0) return errorFromValue(env, value);
       const array = Memory.alloc(1);
       check(bindings.isArray(env, value, array), 'is array');
       if (array.readU8() === 0) return new ArkReference(env, value);
@@ -85,6 +115,43 @@ function fromValue(env, value) {
     }
     default: return new ArkReference(env, value);
   }
+}
+
+function releaseError(reference, native = true) {
+  const id = errorReferences.get(reference);
+  errorReferences.delete(reference);
+  const ref = reference.ref;
+  reference.ref = null;
+  if (native && ref !== null) check(bindings.deleteReference(reference.env, ref), 'release error');
+  Script.unbindWeak(id);
+}
+
+function errorFromValue(env, value) {
+  const read = name => fromValue(env, out(slot => bindings.getProperty(env, value,
+    Memory.allocUtf8String(name), slot), 'error ' + name));
+  const name = read('name');
+  const constructor = Object.hasOwn(errorTypes, name) ? errorTypes[name] : Error;
+  const message = read('message');
+  const error = name === 'AggregateError'
+    ? new AggregateError(read('errors'), message) : new constructor(message);
+  for (const name of ['name', 'stack', 'code', 'cause']) {
+    const field = read(name);
+    if (field !== undefined) error[name] = field;
+  }
+  const reference = new ArkReference(env, value);
+  errorOrigins.set(error, reference);
+  const id = Script.bindWeak(error, () => {
+    if (reference.ref === null || state.disposed) return;
+    state.perform(() => releaseError(reference)).catch(failure => {
+      if (!state.disposed) console.error(failure);
+    });
+  });
+  errorReferences.set(reference, id);
+  return error;
+}
+
+function dispose(native = true) {
+  for (const reference of errorReferences.keys()) releaseError(reference, native);
 }
 
 // A persistent handle to a value in one ArkTS env. Values that cross into the
@@ -118,4 +185,4 @@ class ArkReference {
   }
 }
 
-module.exports = { argumentsArray, toValue, fromValue, ArkReference };
+module.exports = { argumentsArray, toValue, fromValue, ArkReference, dispose };

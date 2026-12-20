@@ -25,6 +25,10 @@ src/
   errors.js     napi 状态检查与异常提取
   values.js     值转换与 ArkReference
   layout.js     JSFunction 布局探测、快照/移植
+  clone.js      运行时函数克隆与 native Method 查找
+  hook.js       方法/构造 hook、原实现调用与异步上下文
+  promise.js    Promise 双向转换和生命周期
+  promise-observer.js  完成通知与可撤销回调
   deopt.js      AOT→解释器桥的发现与 deopt
   scope.js      perform 回调里的 `ark` 作用域（模块/调用/hook）
   backtrace.js  栈回溯（运行时 Error 栈 / libunwinder 同步栈 + 异步栈）
@@ -126,44 +130,33 @@ Ark.perform(async (ark) => {
 });
 ```
 
-系统 API 也可以通过模块标识加载。下面以同步返回字符串的 `@ohos.util.getErrorString`
-为例，枚举方法、取得函数引用、调用原实现并安装 hook，最后恢复和释放引用。
+系统 API 也可以通过模块标识加载。下面以 `@ohos.systemDateTime.getCurrentTime` 为例，
+枚举方法、取得函数引用并安装 hook。替换回调调用原实现并返回原来的 ArkTS Promise。
 
 ```js
-(async () => {
-  let util;
-  let hook;
-  let getErrorString;
-  try {
-    await Ark.perform((ark) => {
-      util = ark.module(ark.moduleName(), '@ohos.util');
-      console.log(ark.names(util));
-      console.log(ark.methods(util)); // 包含 getErrorString
+let systemDateTime;
+let timeHook;
 
-      getErrorString = ark.property(util, 'getErrorString');
-      console.log(ark.invoke(getErrorString, util, 22));
+Ark.perform((ark) => {
+  systemDateTime = ark.module(ark.moduleName(), '@ohos.systemDateTime');
+  console.log(ark.methods(systemDateTime)); // 包含 getCurrentTime
 
-      hook = ark.hook(util, 'getErrorString', (call) => {
-        return call.callOriginal(...call.args) + ' [hooked]';
-      });
-      console.log(ark.call(util, 'getErrorString', 22)); // 带 [hooked] 后缀
-    });
+  const getCurrentTime = ark.property(systemDateTime, 'getCurrentTime');
+  console.log(ark.invoke(getCurrentTime, systemDateTime, false)); // Frida Promise
+  getCurrentTime.release();
 
-    await hook.restore();
-    hook = null;
-    await Ark.perform((ark) => {
-      console.log(ark.call(util, 'getErrorString', 22)); // 恢复原结果
-    });
-  } finally {
-    if (hook) await hook.restore();
-    if (getErrorString) await getErrorString.release();
-    if (util) await util.release();
-  }
-})().catch(console.error);
+  timeHook = ark.hook(systemDateTime, 'getCurrentTime', (call) => {
+    console.log('getCurrentTime args:', call.args);
+    return call.callOriginal(...call.args);
+  });
+  return ark.call(systemDateTime, 'getCurrentTime', false); // 触发 hook
+}).then((time) => {
+  console.log(time); // Promise 兑现的时间值
+  return timeHook.restore();
+})
+  .then(() => systemDateTime.release())
+  .catch(console.error);
 ```
-
-每段 ArkTS 操作都在 `Ark.perform` 回调内执行。跨越 `await` 后，通过新的
-`Ark.perform` 重新进入 ArkTS 线程。
 
 `Ark.perform` 返回 Promise；回调在目标 ArkTS 线程上、在一个 handle scope 内执行，
 因此可以直接调用 napi 能力，不需要额外的加锁或调度。已经在 ArkTS 线程上时，
@@ -239,11 +232,11 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | `ark.methods(object)` | 枚举实例方法（沿原型链） |
 | `ark.statics(type)` | 枚举静态方法 |
 | `ark.construct(type, ...args)` | `new type(...args)` |
-| `ark.call(receiver, name, ...args)` | 调用实例方法 |
+| `ark.call(receiver, name, ...args)` | 调用实例方法；ArkTS Promise 自动转换成 Frida Promise |
 | `ark.invoke(fn, receiver, ...args)` | 以 `receiver` 为 `this` 调用一个函数引用（常用于事先缓存的函数） |
 | `ark.set(receiver, name, value)` / `ark.delete(receiver, name)` | 写/删属性 |
 | `ark.hasOwn(receiver, name)` | 是否是自有属性 |
-| `ark.hook(receiver, name, replacement)` | 安装方法入口 hook，返回 `{ restore() }` |
+| `ark.hook(receiver, name, replacement)` | 安装方法或构造入口 hook；支持异步替换回调，返回 `{ restore() }` |
 | `ark.deopt(fn)` | 对 AOT 方法做方法级 deopt；非 AOT 返回 `false` |
 
 全局：
@@ -258,7 +251,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | `Ark.backtrace([mode])` | `'raw'` / `'symbols'`，返回 `{ mode, source, text, frames }`；`raw` 只能在 ArkTS 线程调用，`symbols` 在任意线程展开当前线程 |
 | `Ark.modules()` | 同步返回已加载模块名列表，REPL 可直接看到结果 |
 | `Ark.records(moduleName)` | 同步返回模块的 record 名列表，需显式指定模块 |
-| `Ark.dispose()` | 释放调度句柄并拒绝未完成任务（需先 restore 所有 hook） |
+| `Ark.dispose()` | 拒绝未完成桥接任务、清理引用并等待调度句柄 finalize（需先 restore 所有 hook） |
 | `Ark.describe()` | env/vm/hook 计数、pending、running、主线程 id 的快照 |
 | `Ark.Reference` | 持久引用类型，跨回调传值用 |
 
@@ -269,14 +262,16 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 ```js
 {
   env,                  // 当前 napi env
-  receiver,             // 原生 this
+  receiver,             // 当前回调内有效的原生 this
+  newTarget,            // 构造调用的原生 new.target；普通调用为 null
   args,                 // 已转换的参数数组
   callOriginal(...args) // 调原实现（内部用克隆对象，不会破坏当前调用）
 }
 ```
 
-返回会被转换回 ArkTS 值；抛异常会作为 ArkTS 异常抛出。`restore()` 恢复入口与属性，
-并释放内部引用。
+返回值会被转换回 ArkTS，Frida Promise 也会转换成 ArkTS Promise；抛出的同步异常和异步拒绝
+会传播给调用方。`callOriginal` 在异步阶段调用时会通过调度器回到 ArkTS 线程。
+`restore()` 恢复入口并释放 hook 引用，已开始的异步替换保留自己的调用上下文直到结束。
 
 ## 版本自适应
 
@@ -287,6 +282,12 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
   Method 的 native 标志、函数的 NAPI 调用标志和可执行入口。
   拷贝长度由 `Method` 偏移 + 48 字节（CodeEntry…HomeObject）推出。
   `getCurrentTime` 已在 6.0 / 7.0 模拟器及 arm64 真机验证 hook、调用原实现和 restore。
+- **函数克隆**：通过运行时调试符号调用 `ObjectFactory::CloneJSFunction`，按原 HClass
+  分配完整函数对象。构造适配同时使用对应 FunctionKind 的只读 native Method；
+  缺少这些符号的运行时会显式报不支持。
+- **Promise**：双向自动转换并保留往返对应关系。ArkTS → Frida 在完成时直接通知，
+  不轮询。回调由 ArkTS 可撤销代理包裹，dispose / 正常脚本卸载会先撤销代理；
+  卸载后才完成的任务不会进入已释放的 Frida 回调。两个运行时的微任务队列相互独立。
 - **deopt**：运行时内部符号不导出，改为在 `libark_jsruntime.so` 的可执行段里扫描三个函数的
   机器码特征（`JSThread::GetCurrent`、`Method::ClearAOTStatusWhenDeopt`、
   `JSFunctionBase::ClearCompiledCodeFlags`），再验证 `JSThread` 里保存的解释器桥入口
@@ -310,7 +311,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | 可调用 Proxy | 尚未支持；空 handler 包装函数的样本在两个模拟器均被布局校验拒绝 |
 | 特殊内建函数 | 尚未通用适配；`Math.abs`、`Array` 构造函数的样本被布局校验拒绝 |
 | getter/setter | 当前接口未提供访问器选择；按属性名 hook 会读取属性值。通过属性描述符取得的原生 `__proto__` getter/setter 也被布局校验拒绝；应用自定义访问器函数尚未验证 |
-| 构造调用 `new` | 尚未支持；Probe 类安装 hook 后构造报 `Constructor is false`，restore 后可正常构造。安装 hook 成功不足以证明可构造性得到保留 |
+| 构造调用 `new` | 支持已验证函数布局的构造 hook，保留 `new.target`、原型及静态属性；特殊内建构造函数仍受上行限制 |
 
 系统模块导出可能是 ArkTS 包装函数、NAPI native 函数或其他 callable 类型，支持范围应按
 具体函数判断。
@@ -318,8 +319,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 ### 其他限制
 
 - AOT 编译器若把被调方法内联进调用者，改写被调函数入口不会生效；需要改为 deopt 调用者
-- hook 基于探测到的 JSFunction 布局做移植与恢复（6.0/7.0 为前 80/72 字节），
-  只对经过函数入口的调用生效
+- hook 保留原函数对象形状，只替换经验证的分派字段；只对经过函数入口的调用生效
 - `ark.modules()` 只能看到运行时**已经加载**的 pandafile（以及当前模块），
   未加载模块不在运行时里；完整模块列表需要 BMS/安装信息，不属于本桥接范围
 - `Ark.performNow()` 只能在 ArkTS 线程上调用（perform 回调或 ArkTS hook 回调内），

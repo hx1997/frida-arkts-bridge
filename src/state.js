@@ -8,6 +8,8 @@ module.exports = {
   vm: null,
   tsfn: null,
   dispatchCallback: null,
+  finalizeCallback: null,
+  finalized: null,
   envCleanupHook: null,
   sniffDisabled: false,
   running: false,
