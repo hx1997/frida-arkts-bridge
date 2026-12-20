@@ -76,15 +76,15 @@ function context(env, vm, threadId) {
   }
 
   function hook(receiver, name, replacement) {
-    const target = new ArkReference(env, toValue(env, receiver));
     const originalValue = property(receiver, name);
-    const original = new ArkReference(env, originalValue);
     const wasOwn = hasOwn(receiver, name);
     const key = Memory.allocUtf8String(name);
     const layout = functionLayout(toValue(env, originalValue));
     if (hookedObjects.has(layout.object.toString())) {
       throw new Error(`${name} is already hooked`);
     }
+    const target = new ArkReference(env, toValue(env, receiver));
+    const original = new ArkReference(env, originalValue);
     hookedObjects.add(layout.object.toString());
     const originalWords = snapshotWords(layout.object, layout.copySize);
 
@@ -137,8 +137,11 @@ function context(env, vm, threadId) {
 
     const functionValue = out(slot => bindings.createFunction(env, key, utf8Length(name),
       callback, ptr(0), slot), `create hook ${name}`);
-    check(bindings.setProperty(env, target.value(env), key, functionValue),
-      `hook ${name}`);
+    // Own methods preserve their descriptor and function identity.
+    if (!wasOwn) {
+      check(bindings.setProperty(env, target.value(env), key, functionValue),
+        `hook ${name}`);
+    }
 
     const cloneCallback = new NativeCallback((callEnv, info) => ptr(0),
       'pointer', ['pointer', 'pointer']);
@@ -154,8 +157,7 @@ function context(env, vm, threadId) {
         return state.perform(ark => {
           restoreWords(layout.object, originalWords);
           hookedObjects.delete(layout.object.toString());
-          if (wasOwn) ark.set(target, name, original);
-          else ark.delete(target, name);
+          if (!wasOwn) ark.delete(target, name);
         })
           .then(() => Promise.all([target.release(), original.release(),
             clone.release()]))

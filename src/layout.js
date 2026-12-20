@@ -5,7 +5,9 @@ const { snapshot } = require('./memory');
 // JSFunction layout knowledge.
 //
 // A JSFunction keeps its Method pointer and a cached code entry side by side,
-// and both mirror the same entry. Cached references dispatch through exactly
+// and both mirror the same entry for bytecode functions. NAPI functions use
+// a native Method and keep their callback entry on the function itself.
+// Cached references dispatch through exactly
 // these slots, so rewriting them redirects calls that never look the property
 // up again. A napi function fills the same object layout, so its state can be
 // transplanted onto the target and copied back for restore.
@@ -30,7 +32,16 @@ function probe(fields, methodOffset) {
     const methodFields = snapshot(method, MIRROR_FIELD + Process.pointerSize);
     const entry = fields.add(methodOffset + Process.pointerSize).readPointer();
     if (entry.isNull()) return null;
-    if (!methodFields.add(MIRROR_FIELD).readPointer().equals(entry)) return null;
+    const mirror = methodFields.add(MIRROR_FIELD).readPointer();
+    if (!mirror.equals(entry)) {
+      // Native Method callField::IsNative is bit 60. The function bitfield
+      // follows its 32-bit length and marks NAPI calls with bit 5.
+      const native = methodFields.add(16).readU64().shr(60).and(1).toNumber() !== 0;
+      const callNapi = (fields.add(methodOffset + 20).readU32() & 32) !== 0;
+      if (!native || !callNapi) return null;
+      const range = Process.findRangeByAddress(entry);
+      if (range === null || range.protection.indexOf('x') === -1) return null;
+    }
     // A Method is a heap object, so its class word is a tagged pointer.
     const classWord = methodFields.readPointer();
     if (classWord.isNull()) return null;
@@ -42,7 +53,7 @@ function probe(fields, methodOffset) {
 
 function stillValid(layout) {
   try {
-    const fields = snapshot(layout.object, layout.methodOffset + Process.pointerSize * 2);
+    const fields = snapshot(layout.object, layout.methodOffset + 24);
     return probe(fields, layout.methodOffset) !== null;
   } catch (error) {
     return false;
