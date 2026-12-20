@@ -42,9 +42,6 @@ node build.js          # 生成 dist/arkts.js
 `build.js` 会把 `src/` 下的 CommonJS 模块内联成一个 IIFE，不依赖 npm 包。
 也可以用 frida-compile 直接编译 `src/index.js`。
 
-`dist/` 不入库；克隆后先执行 `node build.js`，下面示例里的 `dist/arkts.js` 才有内容。
-发布 npm 包时 `prepack` 会自动构建。
-
 ## 接入 Frida
 
 ### 方式一：命令行加载
@@ -129,6 +126,45 @@ Ark.perform(async (ark) => {
 });
 ```
 
+系统 API 也可以通过模块标识加载。下面以同步返回字符串的 `@ohos.util.getErrorString`
+为例，枚举方法、取得函数引用、调用原实现并安装 hook，最后恢复和释放引用。
+
+```js
+(async () => {
+  let util;
+  let hook;
+  let getErrorString;
+  try {
+    await Ark.perform((ark) => {
+      util = ark.module(ark.moduleName(), '@ohos.util');
+      console.log(ark.names(util));
+      console.log(ark.methods(util)); // 包含 getErrorString
+
+      getErrorString = ark.property(util, 'getErrorString');
+      console.log(ark.invoke(getErrorString, util, 22));
+
+      hook = ark.hook(util, 'getErrorString', (call) => {
+        return call.callOriginal(...call.args) + ' [hooked]';
+      });
+      console.log(ark.call(util, 'getErrorString', 22)); // 带 [hooked] 后缀
+    });
+
+    await hook.restore();
+    hook = null;
+    await Ark.perform((ark) => {
+      console.log(ark.call(util, 'getErrorString', 22)); // 恢复原结果
+    });
+  } finally {
+    if (hook) await hook.restore();
+    if (getErrorString) await getErrorString.release();
+    if (util) await util.release();
+  }
+})().catch(console.error);
+```
+
+每段 ArkTS 操作都在 `Ark.perform` 回调内执行。跨越 `await` 后，通过新的
+`Ark.perform` 重新进入 ArkTS 线程。
+
 `Ark.perform` 返回 Promise；回调在目标 ArkTS 线程上、在一个 handle scope 内执行，
 因此可以直接调用 napi 能力，不需要额外的加锁或调度。已经在 ArkTS 线程上时，
 可以用同步的 `Ark.performNow` 直接执行（见下方 API 表）。
@@ -177,10 +213,10 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 
 ### 限制
 
-- 只能加载**当前应用**的模块；跨应用、系统内部模块不在 `ark.module` 的能力范围内。
+- 支持当前应用模块，以及当前应用可加载的系统 API 模块，例如 `@ohos.util`、
+  `@ohos.systemDateTime`。跨应用模块尚未支持。
 - `ark.modules()` 只包含运行时**已经加载**的 pandafile；
   `ark.records()` 需要运行时布局校验通过，失败会显式报错。
-- 知道模块后，用 `ark.names(namespace)` 可以枚举该模块的全部导出。
 
 ## API
 
@@ -246,9 +282,11 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 
 桥接不绑定固定偏移：
 
-- **JSFunction 布局**：在 8..96 字节范围内按指针对齐扫描，用
-  “`Method` 指针 + `CodeEntry` 必须与对象内缓存入口相等” 的不变式定位 `Method` 偏移；
-  拷贝长度由 `Method` 偏移 + 48 字节（CodeEntry…HomeObject）推出。6.0 / 7.0 均实测通过。
+- **JSFunction 布局**：在 8..96 字节范围内按指针对齐扫描。
+  普通函数通过 `Method` 与对象入口的镜像关系定位；对 NAPI native 函数，校验
+  Method 的 native 标志、函数的 NAPI 调用标志和可执行入口。
+  拷贝长度由 `Method` 偏移 + 48 字节（CodeEntry…HomeObject）推出。
+  `getCurrentTime` 已在 6.0 / 7.0 模拟器及 arm64 真机验证 hook、调用原实现和 restore。
 - **deopt**：运行时内部符号不导出，改为在 `libark_jsruntime.so` 的可执行段里扫描三个函数的
   机器码特征（`JSThread::GetCurrent`、`Method::ClearAOTStatusWhenDeopt`、
   `JSFunctionBase::ClearCompiledCodeFlags`），再验证 `JSThread` 里保存的解释器桥入口
@@ -261,6 +299,23 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
   并转换成两个版本都接受的源码路径形式（去掉 `&` 包裹）。
 
 ## 已知限制
+
+### 函数类型与 hook 覆盖
+
+| 函数类型或调用形式 | 当前支持情况 |
+| --- | --- |
+| 已验证布局的普通 ArkTS/JS 方法 | 支持方法入口 hook、调用原实现和 restore |
+| NAPI native 函数 | 支持已验证布局；`@ohos.systemDateTime.getCurrentTime`、`@ohos.util.getErrorString` 已实测通过，其他 API 需具体验证 |
+| `bind()` 返回的函数 | 尚未支持；6.0 / 7.0 模拟器均被布局校验拒绝 |
+| 可调用 Proxy | 尚未支持；空 handler 包装函数的样本在两个模拟器均被布局校验拒绝 |
+| 特殊内建函数 | 尚未通用适配；`Math.abs`、`Array` 构造函数的样本被布局校验拒绝 |
+| getter/setter | 当前接口未提供访问器选择；按属性名 hook 会读取属性值。通过属性描述符取得的原生 `__proto__` getter/setter 也被布局校验拒绝；应用自定义访问器函数尚未验证 |
+| 构造调用 `new` | 尚未支持；Probe 类安装 hook 后构造报 `Constructor is false`，restore 后可正常构造。安装 hook 成功不足以证明可构造性得到保留 |
+
+系统模块导出可能是 ArkTS 包装函数、NAPI native 函数或其他 callable 类型，支持范围应按
+具体函数判断。
+
+### 其他限制
 
 - AOT 编译器若把被调方法内联进调用者，改写被调函数入口不会生效；需要改为 deopt 调用者
 - hook 基于探测到的 JSFunction 布局做移植与恢复（6.0/7.0 为前 80/72 字节），
