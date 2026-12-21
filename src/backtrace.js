@@ -5,8 +5,8 @@ const { out } = require('./errors');
 const { fromValue } = require('./values');
 
 // System traces use bare hex addresses; fallback traces include the 0x prefix.
-const RAW_FRAME = /#(\d+)\s+pc\s+(?:0x)?([0-9a-fA-F]+)\s+(\S+)/g;
-const JS_FRAME = /#(\d+)\s+at\s+(.+?)\s+\((.+?):(\d+):(\d+)\)/g;
+const RAW_FRAME = /^#(\d+)\s+pc\s+(?:0x)?([0-9a-fA-F]+)\s+(\S+)/;
+const JS_FRAME = /^(?:#(\d+)\s+)?at\s+(.+?)\s+\((.+):(\d+):(\d+)\)\s*$/;
 
 const ASYNC_STACK_MODULES = ['libasync_stack.z.so', 'libasync_stack.so'];
 const UNWINDER_MODULES = ['libunwinder.z.so', 'libunwinder.so'];
@@ -56,26 +56,28 @@ function readStdString(buffer) {
 
 function parseFrames(text) {
   const frames = [];
-  let match;
-  RAW_FRAME.lastIndex = 0;
-  while ((match = RAW_FRAME.exec(text)) !== null) {
-    frames.push({
-      index: Number(match[1]),
-      pc: '0x' + match[2].toLowerCase(),
-      module: match[3].replace(/\([0-9a-fA-F]+\)$/, '')
-    });
-  }
-  if (frames.length !== 0) return frames;
-
-  JS_FRAME.lastIndex = 0;
-  while ((match = JS_FRAME.exec(text)) !== null) {
-    frames.push({
-      index: Number(match[1]),
-      function: match[2],
-      file: match[3],
-      line: Number(match[4]),
-      column: Number(match[5])
-    });
+  // Error.stack omits frame numbers. Unwinder output can interleave native
+  // and ArkTS frames, so parse each line instead of returning after native PCs.
+  for (const line of text.split('\n')) {
+    let match = RAW_FRAME.exec(line.trim());
+    if (match !== null) {
+      frames.push({
+        index: Number(match[1]),
+        pc: '0x' + match[2].toLowerCase(),
+        module: match[3].replace(/\([0-9a-fA-F]+\)$/, '')
+      });
+      continue;
+    }
+    match = JS_FRAME.exec(line.trim());
+    if (match !== null) {
+      frames.push({
+        index: match[1] === undefined ? frames.length : Number(match[1]),
+        function: match[2],
+        file: match[3],
+        line: Number(match[4]),
+        column: Number(match[5])
+      });
+    }
   }
   return frames;
 }
@@ -99,9 +101,12 @@ function raw(env) {
 // Unwind the current thread in-process and let the library format its frames.
 // The fp-unwind variant only works on x86_64; on arm64 the frame-pointer walk
 // returns no frames while the default walk does.
-function unwindText() {
+function unwindText(errors) {
   const module = findModule(UNWINDER_MODULES);
-  if (module === null) return '';
+  if (module === null) {
+    errors.push('unwinder: module not found');
+    return '';
+  }
   try {
     const ctor = new NativeFunction(module.getExportByName(
       '_ZN4OHOS9HiviewDFX8UnwinderC1Eb'), 'void', ['pointer', 'bool']);
@@ -121,15 +126,21 @@ function unwindText() {
     enableJsvm(self, 1);
     enableSymbols(self, 1);
     const fpUnwind = Process.arch !== 'arm64';
-    if (!unwindLocal(self, 0, fpUnwind ? 1 : 0, 256, 1, 1)) return '';
+    if (!unwindLocal(self, 0, fpUnwind ? 1 : 0, 256, 1, 1)) {
+      errors.push('unwinder: UnwindLocal returned false');
+      return '';
+    }
 
     const result = Memory.alloc(32);
     result.writeByteArray(new Uint8Array(32));
     callFormatter(module.getExportByName(
       '_ZN4OHOS9HiviewDFX17DfxFrameFormatter12GetFramesStrERKNSt3__h6vectorINS0_8DfxFrameENS2_9allocatorIS4_EEEE'),
       result, getFrames(self));
-    return readStdString(result);
+    const text = readStdString(result);
+    if (text === '') errors.push('unwinder: formatter returned an empty stack');
+    return text;
   } catch (error) {
+    errors.push('unwinder: ' + String(error));
     return '';
   }
 }
@@ -239,9 +250,9 @@ function asyncText() {
   }).join('\n');
 }
 
-function errorFrames(env) {
+function errorFrames(trace) {
   const pcs = [];
-  for (const frame of raw(env).frames) {
+  for (const frame of trace.frames) {
     if (frame.pc === undefined || frame.module === undefined) continue;
     const name = frame.module.substring(frame.module.lastIndexOf('/') + 1);
     let module = null;
@@ -257,7 +268,8 @@ function errorFrames(env) {
 }
 
 function symbols(env) {
-  let sync = unwindText();
+  const errors = [];
+  const sync = unwindText(errors);
   let source = 'unwinder';
   let text = sync;
   const lines = sync.trim().split('\n');
@@ -272,19 +284,26 @@ function symbols(env) {
 
   if (text === '' && env !== null && env !== undefined) {
     try {
-      const pcs = errorFrames(env);
+      const trace = raw(env);
+      const pcs = errorFrames(trace);
       text = pcs.map((pc, index) => {
         const module = Process.findModuleByAddress(pc);
         return `#${String(index).padStart(2, '0')} pc ${pc.toString()}` +
           (module === null ? '' : ` ${module.name}+${pc.sub(module.base).toString()}`);
       }).join('\n');
+      // A source-mapped ArkTS stack has no native PCs to resolve. Keep its
+      // original text instead of reporting a successful but empty fallback.
+      if (text === '') text = trace.text;
       source = 'error';
     } catch (error) {
+      errors.push('error: ' + String(error));
       text = '';
     }
   }
 
-  return { mode: 'symbols', source, text, frames: parseFrames(text) };
+  const result = { mode: 'symbols', source, text, frames: parseFrames(text) };
+  if (errors.length !== 0) result.errors = errors;
+  return result;
 }
 
 module.exports = { raw, symbols };
