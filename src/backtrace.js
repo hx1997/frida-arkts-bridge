@@ -4,7 +4,8 @@ const { bindings } = require('./native');
 const { out } = require('./errors');
 const { fromValue } = require('./values');
 
-const RAW_FRAME = /#(\d+)\s+pc\s+([0-9a-fA-F]+)\s+(\S+)/g;
+// 系统输出使用裸十六进制，回退路径使用 NativePointer 的 0x 前缀。
+const RAW_FRAME = /#(\d+)\s+pc\s+(?:0x)?([0-9a-fA-F]+)\s+(\S+)/g;
 const JS_FRAME = /#(\d+)\s+at\s+(.+?)\s+\((.+?):(\d+):(\d+)\)/g;
 
 const ASYNC_STACK_MODULES = ['libasync_stack.z.so', 'libasync_stack.so'];
@@ -24,19 +25,18 @@ function findModule(names) {
 // cannot set. This stub tail-calls the real function with x8 = result pointer:
 //   mov x8, x1 ; br x2
 let sretStub = null;
+let sretCode = null;
 function callFormatter(formatAddress, out, frames) {
   if (Process.arch !== 'arm64') {
     new NativeFunction(formatAddress, 'void', ['pointer', 'pointer'])(out, frames);
     return;
   }
   if (sretStub === null) {
-    const code = Memory.alloc(64);
-    code.writeByteArray([0xE8, 0x03, 0x01, 0xAA, 0x40, 0x00, 0x1F, 0xD6]);
-    try {
-      Memory.protect(code, 64, 'rwx');
-    } catch (error) {
-      Memory.protect(code, 64, 'r-x');
-    }
+    // 保留分配对象，避免 GC 在跨线程调用前回收跳板；独立页避免改变堆页权限。
+    const code = sretCode = Memory.alloc(Process.pageSize);
+    Memory.patchCode(code, 8, writable => {
+      writable.writeByteArray([0xE8, 0x03, 0x01, 0xAA, 0x40, 0x00, 0x1F, 0xD6]);
+    });
     sretStub = new NativeFunction(code, 'void',
       ['pointer', 'pointer', 'pointer']);
   }
