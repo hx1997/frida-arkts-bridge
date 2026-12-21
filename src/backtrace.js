@@ -4,7 +4,7 @@ const { bindings } = require('./native');
 const { out } = require('./errors');
 const { fromValue } = require('./values');
 
-// 系统输出使用裸十六进制，回退路径使用 NativePointer 的 0x 前缀。
+// System traces use bare hex addresses; fallback traces include the 0x prefix.
 const RAW_FRAME = /#(\d+)\s+pc\s+(?:0x)?([0-9a-fA-F]+)\s+(\S+)/g;
 const JS_FRAME = /#(\d+)\s+at\s+(.+?)\s+\((.+?):(\d+):(\d+)\)/g;
 
@@ -32,7 +32,7 @@ function callFormatter(formatAddress, out, frames) {
     return;
   }
   if (sretStub === null) {
-    // 保留分配对象，避免 GC 在跨线程调用前回收跳板；独立页避免改变堆页权限。
+    // Keep the allocation alive across threads so GC cannot reclaim the stub.
     const code = sretCode = Memory.alloc(Process.pageSize);
     Memory.patchCode(code, 8, writable => {
       writable.writeByteArray([0xE8, 0x03, 0x01, 0xAA, 0x40, 0x00, 0x1F, 0xD6]);
