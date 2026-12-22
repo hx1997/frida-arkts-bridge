@@ -1,5 +1,11 @@
 # frida-arkts-bridge
 
+**简体中文** · [English](README.en.md)
+
+[![GitHub Stars](https://img.shields.io/github/stars/hx1997/frida-arkts-bridge)](https://github.com/hx1997/frida-arkts-bridge/stargazers)
+![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?logo=javascript&logoColor=black)
+[![License: MIT](https://img.shields.io/badge/license-MIT-238636)](package.json)
+
 > 需要配合 [frida-hmos](https://github.com/hx1997/frida-hmos) 使用：frida-hmos 提供
 > HarmonyOS 上的 Frida 运行时（frida-server / Gadget），本项目在其之上提供 ArkTS
 > 运行时桥接。
@@ -9,8 +15,8 @@
 
 - 按模块路径加载模块、枚举导出
 - 读写属性、构造对象、调用实例/静态方法
-- 在宿主与 ArkTS 之间双向转换基本值
-- 以**方法入口**为单位安装 hook
+- 在 Frida 与 ArkTS 之间双向转换基本值和 Promise
+- hook ArkTS 方法和构造函数，调用原实现并恢复
 - 对 AOT 编译的方法做方法级 deopt，把入口交还解释器
 
 ## 目录结构
@@ -278,30 +284,10 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 
 ## 版本自适应
 
-桥接会探测并校验已适配的布局，仍依赖部分运行时内部结构：
-
-- **JSFunction 布局**：在 8..96 字节范围内按指针对齐扫描。
-  普通函数通过 `Method` 与对象入口的镜像关系定位；对 NAPI native 函数，校验
-  Method 的 native 标志、函数的 NAPI 调用标志和可执行入口。
-  hook 保留原函数对象的布局，只替换调用所需的字段；原函数通过运行时克隆保留，
-  完整克隆大小由 HClass 确定。
-  `getCurrentTime` 已在 6.0 / 7.0 模拟器及 arm64 真机验证 hook、调用原实现和 restore。
-- **函数克隆**：通过运行时调试符号调用 `ObjectFactory::CloneJSFunction`，按原 HClass
-  分配完整函数对象。构造适配同时使用对应 FunctionKind 的只读 native Method；
-  缺少这些符号的运行时会显式报不支持。
-- **Promise**：双向自动转换并保留往返对应关系。ArkTS → Frida 在完成时直接通知，
-  不轮询。回调由 ArkTS 可撤销代理包裹，dispose / 正常脚本卸载会先撤销代理；
-  卸载后才完成的任务不会进入已释放的 Frida 回调。两个运行时的微任务队列相互独立。
-- **deopt**：运行时内部符号不导出，改为在 `libark_jsruntime.so` 的可执行段里扫描三个函数的
-  机器码特征（`JSThread::GetCurrent`、`Method::ClearAOTStatusWhenDeopt`、
-  `JSFunctionBase::ClearCompiledCodeFlags`），再验证 `JSThread` 里保存的解释器桥入口
-  落在 `stub.an` 的 `r-x` 段。未知构建会显式报 `deopt is not supported on this runtime`。
-- 模块定位优先 `Process.getModuleByName`，失败时枚举模块，再回退到
-  `/system/lib64/platformsdk`、`/system/lib64`。
-- **模块/记录枚举**：通过导出符号 `JSPandaFileManager::GetInstance`
-  定位已加载 pandafile 容器，再用“哈希表形状 + 描述串相等 + abc 文件大小”三重不变式
-  确定 `JSPandaFile` 布局；record 名由导出的 `GetRecordNameWithBundlePack` 产出，
-  并转换成两个版本都接受的源码路径形式（去掉 `&` 包裹）。
+- **函数与构造调用**。桥接库在运行时检查函数布局，用克隆保留原实现。构造调用保留 `new.target`、原型和静态属性。
+- **Promise**。两个运行时各自处理微任务。Promise 完成时直接通知另一端，脚本卸载或调用 `Ark.dispose()` 时撤销待执行的回调。
+- **AOT**。`ark.deopt()` 依赖当前运行时的解释器入口。无法识别时会报 `deopt is not supported on this runtime`。
+- **模块与 record**。桥接库从已加载的 Panda 文件读取模块信息，校验运行时布局后返回 record 名。
 
 ## 已知限制
 
@@ -330,8 +316,5 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 - `Ark.performNow()` 只能在 ArkTS 线程上调用（perform 回调或 ArkTS hook 回调内），
   其他线程会抛 `Ark.performNow must be called on the ArkTS thread`
 - 桥接目前只接管了主 ArkTS 引擎，worker 线程不在支持范围内
-- `ark.records()` 会调用运行时内部函数，调用前先用不变量验证 `JSPandaFile` 布局
-  （哈希表形状、描述串与键相等、abc 头大小、方法表范围、前 64 个 method id 能解析出
-  至少两个合法 record 名）；不满足时显式抛
-  `Record enumeration is not supported on this runtime build`，不会拿错误 id 调运行时，
-  此时 `ark.modules()` 仍可用
+- 当前运行时的布局无法识别时，`ark.records()` 会报
+  `Record enumeration is not supported on this runtime build`，`ark.modules()` 仍可用

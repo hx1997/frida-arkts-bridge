@@ -1,0 +1,286 @@
+# frida-arkts-bridge
+
+[简体中文](README.md) · **English**
+
+[![GitHub Stars](https://img.shields.io/github/stars/hx1997/frida-arkts-bridge)](https://github.com/hx1997/frida-arkts-bridge/stargazers)
+![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?logo=javascript&logoColor=black)
+[![License: MIT](https://img.shields.io/badge/license-MIT-238636)](package.json)
+
+> [frida-hmos](https://github.com/hx1997/frida-hmos) provides the Frida runtime on HarmonyOS through frida-server or Gadget. This library adds ArkTS support.
+
+frida-arkts-bridge is a pure JavaScript bridge between [Frida](https://frida.re) and ArkTS on OpenHarmony and HarmonyOS. It runs in the app process without a separate client, RPC or preregistered callbacks. The following operations run on the ArkTS thread.
+
+- Load modules by path and list their exports
+- Read and write properties, construct objects and call instance or static methods
+- Convert primitive values and promises in both directions
+- Hook ArkTS methods and constructors, call the original implementation and restore it
+- Deoptimize individual AOT-compiled methods so the interpreter handles subsequent calls
+
+## Source layout
+
+```
+src/
+  index.js            Global Ark API
+  scheduler.js        ArkTS thread scheduling and startup detection
+  state.js            Shared scheduler and lifecycle state
+  enumerate.js        Loaded modules and records
+  native.js           N-API and runtime bindings
+  errors.js           N-API status checks and exceptions
+  values.js           Value conversion and ArkReference
+  layout.js           JSFunction layout detection and snapshots
+  clone.js            Function cloning and native Method lookup
+  hook.js             Method and constructor hooks, original calls and async context
+  promise.js          Promise conversion and lifetime management
+  promise-observer.js Settlement notifications and revocable callbacks
+  deopt.js            Interpreter bridge discovery and AOT deoptimization
+  scope.js            Callback scope for Ark.perform
+  backtrace.js        Error stacks, synchronous unwinding and async frames
+docs/
+  arkts-model.md      Modules, exports, namespaces and records (in Chinese)
+build.js              Dependency-free bundler
+```
+
+## Build
+
+```bash
+node build.js          # Generates dist/arkts.js
+```
+
+The build script inlines the CommonJS modules in `src/` into a single IIFE without npm dependencies. You can also compile `src/index.js` directly with frida-compile.
+
+## Using the bridge with Frida
+
+### Option 1. Frida CLI
+
+Load the bundle as a script through Gadget or frida-server. To attach to a running app, use the following commands.
+
+```bash
+hdc shell "/data/local/tmp/frida-server -l 127.0.0.1:27052"
+hdc fport tcp:37052 tcp:27052
+frida -H 127.0.0.1:37052 -p $(hdc shell pidof com.example.app) -l dist/arkts.js
+```
+
+Spawn requires a root shell (`hdc shell whoami` returns `root`). On OpenHarmony 7.0, disable preloading and restart appspawn first.
+
+```bash
+hdc shell param set persist.appspawn.preload false
+hdc shell 'kill -9 $(pidof appspawn)'
+```
+
+Then start the app in spawn mode.
+
+```bash
+frida -H 127.0.0.1:37052 -f com.example.app -l dist/arkts.js
+```
+
+During startup, `Ark.perform` queues callbacks until the ArkTS event loop is ready. The bridge has been tested with frida-server attach and spawn on 6.0 and 7.0 x86_64 emulators and with Gadget attach on an arm64 phone.
+
+### Option 2. Gadget script
+
+Configure a startup script in `frida-gadget.config` or load `dist/arkts.js` through a session with `script.load()`.
+
+```bash
+hdc fport tcp:37042 tcp:27042
+frida -H 127.0.0.1:37042 -n Gadget -l dist/arkts.js
+```
+
+The bridge requires no callback registration in the ArkTS app.
+
+### Option 3. Embed in your agent
+
+```js
+require('./dist/arkts.js');   // Define globalThis.Ark
+Ark.perform((ark) => { /* ... */ });
+```
+
+## Quick start
+
+```js
+Ark.perform(async (ark) => {
+  // 1. Look up moduleInfo and path at runtime
+  console.log(ark.bundleName());      // 'com.example'
+  console.log(ark.modules());         // ['entry']
+  const records = ark.records('entry');
+  console.log(records);               // ['entry/src/main/ets/pages/Model', ...]
+
+  // 2. Load the module by name and record
+  const Model = ark.module('entry',
+    records.find((name) => name.endsWith('/Model')));
+
+  // 3. Get an exported class, function or object
+  const Probe = ark.use(Model, 'Probe');
+
+  // 4. Construct an instance and call a method
+  const probe = ark.construct(Probe, 5);
+  console.log(ark.call(probe, 'add', 7)); // 12
+
+  // 5. Hook the method entry, including calls through cached references
+  const cached = ark.property(probe, 'add');
+  const hook = ark.hook(probe, 'add', (call) => {
+    const original = call.callOriginal(call.args[0]);
+    return original + 1000;
+  });
+  console.log(ark.invoke(cached, probe, 7)); // 1012
+
+  // 6. Restore the original method
+  await hook.restore();
+});
+```
+
+System APIs also have module identifiers. This example lists methods on `@ohos.systemDateTime`, gets a reference to `getCurrentTime` and hooks it. The replacement calls the original and returns its promise.
+
+```js
+let systemDateTime;
+let timeHook;
+
+Ark.perform((ark) => {
+  systemDateTime = ark.module(ark.moduleName(), '@ohos.systemDateTime');
+  console.log(ark.methods(systemDateTime)); // Includes getCurrentTime
+
+  const getCurrentTime = ark.property(systemDateTime, 'getCurrentTime');
+  console.log(ark.invoke(getCurrentTime, systemDateTime, false)); // Frida Promise
+  getCurrentTime.release();
+
+  timeHook = ark.hook(systemDateTime, 'getCurrentTime', (call) => {
+    console.log('getCurrentTime args:', call.args);
+    return call.callOriginal(...call.args);
+  });
+  return ark.call(systemDateTime, 'getCurrentTime', false); // Trigger the hook
+}).then((time) => {
+  console.log(time); // Time returned by the promise
+  return timeHook.restore();
+})
+  .then(() => systemDateTime.release())
+  .catch(console.error);
+```
+
+`Ark.perform` returns a promise. The callback runs in a handle scope on the ArkTS thread and can call N-API directly. If you are already on that thread, use `Ark.performNow` for synchronous work.
+
+## Choosing moduleInfo and path
+
+See the [ArkTS runtime model](docs/arkts-model.md) for an introduction to modules, exports, namespaces and records in Chinese.
+
+The two arguments to `ark.module(moduleInfo, path)` identify the app module and a record within it. You can read both from the runtime.
+
+```js
+Ark.perform((ark) => {
+  ark.bundleName();       // Current bundle, e.g. 'com.h7.sideapp'
+  ark.moduleName();       // Current module, e.g. 'entry'
+  ark.modules();          // Loaded modules, e.g. ['entry']
+  ark.records('entry');   // Record names usable as path values
+});
+```
+
+- `moduleInfo` accepts `<bundleName>/<moduleName>` or just the module name for the current bundle.
+- `path` accepts a record name from `ark.records(moduleName)`, such as `entry/src/main/ets/pages/Model`.
+
+### Deriving names from the project
+
+Find `bundleName` in `AppScope/app.json5` and the HAP module's `name` in `module.json5`. The module name is often `entry`. The record path usually matches the source path relative to the project root, without the extension.
+
+| Source file | Path |
+| --- | --- |
+| `entry/src/main/ets/pages/Model.ets` | `entry/src/main/ets/pages/Model` |
+| `library/src/main/ets/utils/Format.ets` (HAR/HSP) | `library/src/main/ets/utils/Format` |
+
+Ability records can follow the layout inside the HAP. Both `entry/ets/entryability/EntryAbility` and `entry/src/main/ets/entryability/EntryAbility` occur.
+
+For installed apps, `hdc shell bm dump -n <bundleName>` shows bundle and module names. A load error includes the attempted path in `load module <path>: ...`.
+
+### Limitations
+
+- The bridge loads modules in the current app and system APIs available to it, such as `@ohos.util` and `@ohos.systemDateTime`. Cross-app loading is unsupported.
+- Module enumeration covers loaded Panda files. Record enumeration requires a recognized runtime layout.
+
+## API
+
+The callback passed to `Ark.perform` receives the following methods on `ark`.
+
+| API | Behavior |
+| --- | --- |
+| `ark.module(moduleInfo, path)` | Loads a module and returns its namespace. |
+| `ark.use(namespace, name)` | Gets a named export from a namespace. |
+| `ark.use(moduleInfo, path, name)` | Loads a module and gets a named export. Omit `name` to get the namespace. |
+| `ark.bundleName()` | Returns the current bundle name. |
+| `ark.moduleName()` | Returns the current module name. |
+| `ark.modules()` | Lists loaded modules and includes the current module. |
+| `ark.records([moduleName])` | Lists record names for a module. Defaults to the current module. |
+| `ark.property(object, name)` | Reads a property. Returns primitive values directly and objects by reference. |
+| `ark.cast(value)` | Wraps a value in a reference. Existing references pass through unchanged. |
+| `ark.retain(value)` | Same as `ark.cast(value)`. Returns a persistent reference. |
+| `ark.backtrace([mode])` | Returns stack text and parsed frames. The `symbols` mode can include asynchronous frames. |
+| `ark.names(object)` | Lists property names on an object or namespace. |
+| `ark.methods(object)` | Lists instance methods along the prototype chain. |
+| `ark.statics(type)` | Lists static methods. |
+| `ark.construct(type, ...args)` | Constructs an instance with `new`. |
+| `ark.call(receiver, name, ...args)` | Calls a method by name. An ArkTS promise becomes a Frida promise. |
+| `ark.invoke(fn, receiver, ...args)` | Calls a function reference with `receiver` as `this`. |
+| `ark.set(receiver, name, value)` / `ark.delete(receiver, name)` | Sets or deletes a property. |
+| `ark.hasOwn(receiver, name)` | Checks whether a property belongs directly to the object. |
+| `ark.hook(receiver, name, replacement)` | Supports methods and constructors. Returns a handle with an asynchronous `restore()` method. |
+| `ark.deopt(fn)` | Requests method-level deoptimization. Returns `false` for a method without AOT code. |
+
+The global `Ark` object exposes the following API.
+
+| API | Behavior |
+| --- | --- |
+| `Ark.perform(fn)` | Runs `fn(ark)` on the ArkTS thread. Waits for the runtime to become ready at startup and returns a promise. |
+| `Ark.performNow(fn)` | Runs synchronously on the ArkTS thread. Throws on other threads. |
+| `Ark.isMainThread()` | Checks whether the current thread is the main ArkTS thread. |
+| `Ark.available` | Indicates whether the VM and environment are ready. |
+| `Ark.retain(ref)` | Keeps a reference across callbacks. |
+| `Ark.backtrace([mode])` | Returns stack data with `mode`, `source`, `text` and `frames`. The default `raw` mode requires the ArkTS thread. The `symbols` mode captures the current thread. |
+| `Ark.modules()` | Returns loaded module names synchronously. |
+| `Ark.records(moduleName)` | Returns record names synchronously for the specified module. |
+| `Ark.dispose()` | Rejects pending work, releases references and waits for scheduler cleanup. Restore all hooks first. |
+| `Ark.describe()` | Reports the VM, environment, main thread ID, hook count and scheduling state. |
+| `Ark.Reference` | A persistent reference to an ArkTS value. Call `release()` when finished. |
+
+### Hook callbacks
+
+The replacement receives a call context.
+
+```js
+{
+  env,                  // Current N-API environment
+  receiver,             // Native this, valid during this callback
+  newTarget,            // Native new.target for constructors, null otherwise
+  args,                 // Converted arguments
+  callOriginal(...args) // Invoke the original through its clone
+}
+```
+
+The bridge converts return values and Frida promises back to ArkTS. Exceptions and promise rejections propagate to the caller. After an asynchronous operation, `callOriginal` schedules the original call on the ArkTS thread. `restore()` restores the entry point and releases hook references. Pending async replacements keep their call contexts until they finish.
+
+## Runtime compatibility
+
+- The bridge checks function layouts at runtime and preserves the original implementation in a clone. Constructors retain `new.target`, the prototype and static properties.
+- Each runtime processes its own microtasks. Promise settlement notifies the other runtime directly. Script unload and `Ark.dispose()` revoke pending callbacks.
+- `ark.deopt()` depends on the interpreter entry point. If the bridge cannot identify it, the call fails with `deopt is not supported on this runtime`.
+- The bridge reads module information from loaded Panda files and validates the runtime layout before returning record names.
+
+## Known limitations
+
+### Function types and hook coverage
+
+| Function type | Coverage |
+| --- | --- |
+| Ordinary ArkTS and JavaScript methods | Supported on recognized runtime layouts. |
+| Native NAPI functions | Tested with `@ohos.systemDateTime.getCurrentTime` and `@ohos.util.getErrorString`. Coverage varies by function. |
+| Bound functions | Unsupported on both tested emulators. |
+| Callable proxies | Unsupported. The empty-handler proxy failed layout validation on both emulators. |
+| Built-ins | The tested `Math.abs` and `Array` functions failed layout validation. |
+| Getters and setters | Property lookup reads the value. The API has no accessor selector. The native `__proto__` accessors failed validation. Custom accessors remain untested. |
+| Constructors | Supported layouts preserve the prototype, static properties and `new.target`. |
+| Promise-returning functions | Supported for the function types above that accept hooks, including async replacements. |
+
+System APIs can be ArkTS wrappers, native NAPI functions or other callables. Support depends on the individual function.
+
+### Other limitations
+
+- The AOT compiler may inline a method. In that case, deoptimization applies to the caller.
+- Hooks preserve the function object's shape and affect only calls that pass through the function entry.
+- `ark.modules()` includes loaded Panda files and the current module. A complete list requires installation metadata from the bundle manager.
+- `Ark.performNow()` requires the ArkTS thread, as in a perform or hook callback. Other threads get `Ark.performNow must be called on the ArkTS thread`.
+- The bridge supports the main ArkTS engine. Worker engines are unsupported.
+- On unknown runtime layouts, `ark.records()` reports `Record enumeration is not supported on this runtime build`. `ark.modules()` remains available.
