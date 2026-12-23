@@ -4,7 +4,7 @@
 
 [![GitHub Stars](https://img.shields.io/github/stars/hx1997/frida-arkts-bridge)](https://github.com/hx1997/frida-arkts-bridge/stargazers)
 ![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?logo=javascript&logoColor=black)
-[![License: MIT](https://img.shields.io/badge/license-MIT-238636)](package.json)
+[![License: MIT](https://img.shields.io/badge/license-MIT-238636)](LICENSE)
 
 > [frida-hmos](https://github.com/hx1997/frida-hmos) provides the Frida runtime on HarmonyOS through frida-server or Gadget. This library adds ArkTS support.
 

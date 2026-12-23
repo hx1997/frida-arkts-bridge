@@ -4,7 +4,7 @@
 
 [![GitHub Stars](https://img.shields.io/github/stars/hx1997/frida-arkts-bridge)](https://github.com/hx1997/frida-arkts-bridge/stargazers)
 ![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?logo=javascript&logoColor=black)
-[![License: MIT](https://img.shields.io/badge/license-MIT-238636)](package.json)
+[![License: MIT](https://img.shields.io/badge/license-MIT-238636)](LICENSE)
 
 > 需要配合 [frida-hmos](https://github.com/hx1997/frida-hmos) 使用：frida-hmos 提供
 > HarmonyOS 上的 Frida 运行时（frida-server / Gadget），本项目在其之上提供 ArkTS
