@@ -6,6 +6,7 @@ const { check, out } = require('./errors');
 const promises = require('./promise');
 const values = require('./values');
 const hooks = require('./hook');
+const enumerate = require('./enumerate');
 
 const VM_GETTER_NAMES = [
   '_ZNK15ArkNativeEngine17GetEcmaVmCriticalEv',
@@ -171,6 +172,7 @@ function startLoop(env) {
     hooks.disposeCalls(false);
     promises.dispose(false);
     values.dispose(false);
+    enumerate.clearExportCache();
     state.env = null;
     state.vm = null;
     state.tsfn = null;
@@ -386,6 +388,7 @@ function dispose() {
       hooks.disposeCalls();
       promises.dispose();
       values.dispose();
+      enumerate.clearExportCache();
       check(bindings.removeEnvCleanupHook(state.env, state.envCleanupHook, ptr(0)), 'remove env cleanup hook');
       stopWaiting();
       state.disposed = true;

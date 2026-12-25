@@ -122,9 +122,37 @@ function forEachNode(map, callback) {
   }
 }
 
+// Symbol resolution is expensive on OHOS. Keep addresses only for the
+// current module lifetime; records and other runtime values remain uncached.
+const resolvedExports = new Map();
+let exportObserver = null;
+
+function clearExportCache() {
+  if (exportObserver !== null) {
+    exportObserver.detach();
+    exportObserver = null;
+  }
+  resolvedExports.clear();
+}
+
 function getExport(lib, name) {
+  if (exportObserver === null) {
+    exportObserver = Process.attachModuleObserver({
+      onRemoved(module) {
+        resolvedExports.delete(module.base.toString());
+      }
+    });
+  }
+  const key = lib.base.toString();
+  let entry = resolvedExports.get(key);
+  if (entry === undefined || entry.path !== lib.path || entry.size !== lib.size) {
+    entry = { path: lib.path, size: lib.size, addresses: new Map() };
+    resolvedExports.set(key, entry);
+  }
+  if (entry.addresses.has(name)) return entry.addresses.get(name);
   const address = lib.getExportByName(name);
   if (address === null) throw new Error(`Missing runtime export: ${name}`);
+  entry.addresses.set(name, address);
   return address;
 }
 
@@ -351,5 +379,6 @@ module.exports = {
   currentModuleName,
   modules,
   records,
-  decodeString
+  decodeString,
+  clearExportCache
 };
