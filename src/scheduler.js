@@ -150,22 +150,17 @@ function startLoop(env) {
     dispatch(envPointer, Process.getCurrentThreadId());
   }, 'void', ['pointer', 'pointer', 'pointer', 'pointer']);
 
-  state.finalized = new Promise(resolve => {
-    state.finalizeCallback = new NativeCallback(() => {
-      setImmediate(resolve);
-    }, 'void', ['pointer', 'pointer', 'pointer']);
-  });
-
   const name = Memory.allocUtf8String('arkts-bridge');
   const resourceSlot = Memory.alloc(Process.pointerSize);
   check(bindings.createString(env, name, 12, resourceSlot), 'create resource name');
 
   const tsfnSlot = Memory.alloc(Process.pointerSize);
   check(bindings.createThreadsafeFunction(env, ptr(0), ptr(0),
-    resourceSlot.readPointer(), 0, 1, ptr(0), state.finalizeCallback, ptr(0), dispatchCallback,
+    resourceSlot.readPointer(), 0, 1, ptr(0), ptr(0), ptr(0), dispatchCallback,
     tsfnSlot), 'create thread-safe function');
 
-  state.tsfn = tsfnSlot.readPointer();
+  const tsfn = tsfnSlot.readPointer();
+  state.tsfn = tsfn;
   state.dispatchCallback = dispatchCallback;
   state.envCleanupHook = new NativeCallback(function () {
     state.disposed = true;
@@ -395,10 +390,26 @@ function dispose() {
       rejectPending(new Error('Ark bridge has been disposed'));
       const tsfn = state.tsfn;
       state.tsfn = null;
-      // Let the dispatch callback return before releasing its TSFN. The
-      // finalizer, rather than a timeout, acknowledges native teardown.
+      // Let dispatch return first. Install the cleanup hook only while
+      // releasing this TSFN, so it does not keep an idle script alive.
       setImmediate(() => {
         try {
+          const cleanupAddress = bindings.napi.getExportByName(
+            '_ZN19NativeSafeAsyncWork7CleanUpEv');
+          state.finalized = new Promise(done => {
+            const listener = Interceptor.attach(cleanupAddress, {
+              onEnter(args) {
+                this.ours = args[0].equals(tsfn);
+              },
+              onLeave() {
+                if (!this.ours) return;
+                setImmediate(() => {
+                  listener.detach();
+                  done();
+                });
+              }
+            });
+          });
           check(bindings.releaseThreadsafeFunction(tsfn, 0), 'release thread-safe function');
         } catch (error) {
           reject(error);
