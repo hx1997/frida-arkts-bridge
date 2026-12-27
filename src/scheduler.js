@@ -273,9 +273,8 @@ function markRuntimeReady() {
   if (waitingForRuntime) readinessTimer = setInterval(tick, 50);
 }
 
-// Called from ApplicationImpl::PerformAppReady(), which runs exactly once after
-// the main loop starts; the polling timer only covers builds where that symbol
-// or the runner state is unavailable.
+// ApplicationImpl::PerformAppReady() returns after the runtime is initialised.
+// Poll only on builds that do not export this application-ready event.
 function waitForRuntime() {
   if (waitingForRuntime) return;
   waitingForRuntime = true;
@@ -284,7 +283,7 @@ function waitForRuntime() {
   if (appkit !== null) {
     try {
       readinessHook = Interceptor.attach(appkit.getExportByName(APP_READY_SYMBOL), {
-        onEnter() {
+        onLeave() {
           markRuntimeReady();
         }
       });
@@ -293,10 +292,12 @@ function waitForRuntime() {
     }
   }
 
-  const fallback = function () {
+  // The runner starts before the forked VM replaces its UV loop. Once the
+  // application-ready hook is installed, let that event open the queue.
+  if (readinessHook !== null) return;
+  readinessTimer = setInterval(() => {
     if (isRuntimeRunning()) markRuntimeReady();
-  };
-  readinessTimer = setInterval(fallback, readinessHook === null ? 50 : 1000);
+  }, 50);
 }
 
 function perform(callback) {
@@ -390,13 +391,14 @@ function dispose() {
       rejectPending(new Error('Ark bridge has been disposed'));
       const tsfn = state.tsfn;
       state.tsfn = null;
-      // Let dispatch return first. Install the cleanup hook only while
-      // releasing this TSFN, so it does not keep an idle script alive.
-      setImmediate(() => {
-        try {
-          const cleanupAddress = bindings.napi.getExportByName(
-            '_ZN19NativeSafeAsyncWork7CleanUpEv');
-          state.finalized = new Promise(done => {
+      // Publish the acknowledgement before scheduling the release. Otherwise
+      // the promise chain below can read null and finish before native cleanup.
+      state.finalized = new Promise((done, fail) => {
+        // Releasing after dispatch returns keeps its native callback alive.
+        setImmediate(() => {
+          try {
+            const cleanupAddress = bindings.napi.getExportByName(
+              '_ZN19NativeSafeAsyncWork7CleanUpEv');
             const listener = Interceptor.attach(cleanupAddress, {
               onEnter(args) {
                 this.ours = args[0].equals(tsfn);
@@ -409,11 +411,11 @@ function dispose() {
                 });
               }
             });
-          });
-          check(bindings.releaseThreadsafeFunction(tsfn, 0), 'release thread-safe function');
-        } catch (error) {
-          reject(error);
-        }
+            check(bindings.releaseThreadsafeFunction(tsfn, 0), 'release thread-safe function');
+          } catch (error) {
+            fail(error);
+          }
+        });
       });
     }).then(() => state.finalized).then(resolve, reject);
   }).catch(error => {
