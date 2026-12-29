@@ -12,7 +12,9 @@ frida-arkts-bridge is a pure JavaScript bridge between [Frida](https://frida.re)
 
 - Load modules by path and list their exports
 - Read and write properties, construct objects and call instance or static methods
-- Convert primitive values and promises in both directions
+- Convert primitives, BigInt, binary buffers/views, Date/RegExp and promises in both directions
+- Inspect object metadata and dump recursive snapshots safely via N-API without invoking getters
+- Create revocable ArkTS callbacks and listener proxies, with automatic handle scoping and `$`-prefixed object wrappers
 - Hook ArkTS methods and constructors, call the original implementation and restore it
 - Deoptimize individual AOT-compiled methods so the interpreter handles subsequent calls
 
@@ -26,7 +28,11 @@ src/
   enumerate.js        Loaded modules and records
   native.js           N-API and runtime bindings
   errors.js           N-API status checks and exceptions
-  values.js           Value conversion and ArkReference
+  handles.js          Automatic HandleScope tracking for Ark.perform
+  values.js           Value conversion (primitives/BigInt/binary/Date/RegExp) and ArkReference
+  callbacks.js        Revocable callbacks (ark.callback) and listener proxies (ark.createProxy)
+  inspect.js          Safe N-API object inspection (inspect) and recursive snapshots (dump)
+  wrap.js             `$`-prefixed Proxy wrapper for ArkTS references
   layout.js           JSFunction layout detection and snapshots
   clone.js            Function cloning and native Method lookup
   hook.js             Method and constructor hooks, original calls and async context
@@ -103,8 +109,8 @@ Ark.perform(async (ark) => {
   const records = ark.records('entry');
   console.log(records);               // ['entry/src/main/ets/pages/Model', ...]
 
-  // 2. Load the module by name and record
-  const Model = ark.module('entry',
+  // 2. Load the record namespace (moduleInfo is inferred automatically)
+  const Model = ark.load(
     records.find((name) => name.endsWith('/Model')));
 
   // 3. Get an exported class, function or object
@@ -134,7 +140,7 @@ let systemDateTime;
 let timeHook;
 
 Ark.perform((ark) => {
-  systemDateTime = ark.module(ark.moduleName(), '@ohos.systemDateTime');
+  systemDateTime = ark.retain(ark.load('@ohos.systemDateTime'));
   console.log(ark.methods(systemDateTime)); // Includes getCurrentTime
 
   const getCurrentTime = ark.property(systemDateTime, 'getCurrentTime');
@@ -156,32 +162,35 @@ Ark.perform((ark) => {
 
 `Ark.perform` returns a promise. The callback runs in a handle scope on the ArkTS thread and can call N-API directly. If you are already on that thread, use `Ark.performNow` for synchronous work.
 
-## Choosing moduleInfo and path
+## Choosing path and moduleInfo
 
 See the [ArkTS runtime model](docs/arkts-model.md) for an introduction to modules, exports, namespaces and records in Chinese.
 
-The two arguments to `ark.module(moduleInfo, path)` identify the app module and a record within it. You can read both from the runtime.
+`ark.load(path, [moduleInfo])` calls `napi_load_module_with_info(env, path, module_info)`. You can inspect the loaded HAP/HSP modules and record paths from the runtime.
 
 ```js
 Ark.perform((ark) => {
   ark.bundleName();       // Current bundle, e.g. 'com.h7.sideapp'
   ark.moduleName();       // Current module, e.g. 'entry'
-  ark.modules();          // Loaded modules, e.g. ['entry']
+  ark.modules();          // Loaded HAP/HSP modules, e.g. ['entry']
   ark.records('entry');   // Record names usable as path values
 });
 ```
 
-- `moduleInfo` accepts `<bundleName>/<moduleName>` or just the module name for the current bundle.
-- `path` accepts a record name from `ark.records(moduleName)`, such as `entry/src/main/ets/pages/Model`.
+- `path` is a module specifier: a record path from `ark.records(moduleName)` (e.g. `entry/src/main/ets/pages/Model`), a system API (`@ohos.deviceInfo`), a HAR/HSP/ohpm package name (`hsp`, `@ohos/axios`), or an app native library (`libentry.so`).
+- `moduleInfo` (optional) identifies the hosting HAP/HSP context as `<bundleName>/<moduleName>` or just `<moduleName>` for the current bundle. When omitted, system APIs pass `NULL` and app specifiers infer the matching loaded HAP/HSP or fall back to the current module. For HAR/HSP/ohpm packages and app `.so` libraries, pass the hosting HAP/HSP (typically `'entry'`) if needed.
 
 ### Deriving names from the project
 
-Find `bundleName` in `AppScope/app.json5` and the HAP module's `name` in `module.json5`. The module name is often `entry`. The record path usually matches the source path relative to the project root, without the extension.
+Find `bundleName` in `AppScope/app.json5` and the hosting HAP/HSP `name` in `module.json5` (often `entry`). Record paths usually match the source path relative to the project root, without the extension.
 
-| Source file | Path |
-| --- | --- |
-| `entry/src/main/ets/pages/Model.ets` | `entry/src/main/ets/pages/Model` |
-| `library/src/main/ets/utils/Format.ets` (HAR/HSP) | `library/src/main/ets/utils/Format` |
+| Target | `path` example | `moduleInfo` |
+| --- | --- | --- |
+| HAP source file (`entry/src/main/ets/pages/Model.ets`) | `entry/src/main/ets/pages/Model` | Optional, or `'entry'` / `'bundleName/entry'` |
+| HAR / HSP source or package | `library/src/main/ets/utils/Format` / `har_name` / `hsp_name` | Hosting HAP/HSP (e.g. `'entry'`) |
+| ohpm package | `@ohos/axios` | Hosting HAP/HSP (e.g. `'entry'`) |
+| App native library | `libentry.so` | Hosting HAP/HSP (e.g. `'entry'`) |
+| System API | `@ohos.deviceInfo` | Optional (`NULL`) |
 
 Ability records can follow the layout inside the HAP. Both `entry/ets/entryability/EntryAbility` and `entry/src/main/ets/entryability/EntryAbility` occur.
 
@@ -198,16 +207,24 @@ The callback passed to `Ark.perform` receives the following methods on `ark`.
 
 | API | Behavior |
 | --- | --- |
-| `ark.module(moduleInfo, path)` | Loads a module and returns its namespace. |
+| `ark.load(path, [moduleInfo])` | Loads a system API (`@ohos.*`), app record, HAR/HSP/ohpm package or native `.so` via `napi_load_module_with_info` and returns its namespace; infers `moduleInfo` when omitted. |
+| `ark.global()` / `ark.getContext()` | Returns a reference to `globalThis` or invokes `globalThis.getContext()`. |
+| `ark.apiVersion()` / `ark.osVersion()` | Reads `sdkApiVersion` and `osFullName` from `@ohos.deviceInfo`. |
 | `ark.use(namespace, name)` | Gets a named export from a namespace. |
-| `ark.use(moduleInfo, path, name)` | Loads a module and gets a named export. Omit `name` to get the namespace. |
+| `ark.use(path, name, [moduleInfo])` | Loads a module and gets a named export. Omit `name` to get the namespace. |
 | `ark.bundleName()` | Returns the current bundle name. |
 | `ark.moduleName()` | Returns the current module name. |
-| `ark.modules()` | Lists loaded modules and includes the current module. |
-| `ark.records([moduleName])` | Lists record names for a module. Defaults to the current module. |
+| `ark.modules()` | Lists loaded HAP/HSP modules and includes the current module. |
+| `ark.records([moduleName])` | Lists record names for a module. Defaults to the current module; results can be passed directly to `ark.load`. |
 | `ark.property(object, name)` | Reads a property. Returns primitive values directly and objects by reference. |
 | `ark.cast(value)` | Wraps a value in a reference. Existing references pass through unchanged. |
-| `ark.retain(value)` | Same as `ark.cast(value)`. Returns a persistent reference. |
+| `ark.retain(value)` | Exempts a reference, callback or proxy from the current `Ark.perform` handle scope so it survives after the callback ends. |
+| `ark.wrap(value)` | Wraps a reference in a `$`-namespaced Proxy (`$get`, `$set`, `$inspect`, `$dump`, `$new`, `$super`, `$bytes`, `$hook`, `$retain`, `$release`; other properties forward as method calls). |
+| `ark.inspect(object, [options])` | Walks the prototype chain via property descriptors without invoking getters. |
+| `ark.dump(object, [options])` | Produces a bounded recursive snapshot handling cycles, BigInt, binary previews, Date and accessors. |
+| `ark.bytes(object, [offset, length])` / `ark.writeBytes(object, data, [offset])` | Reads or mutates bytes of an ArkTS `ArrayBuffer`, `TypedArray` or `DataView` in place. |
+| `ark.callback(fn, [name])` | Wraps a Frida function in a `Proxy.revocable`-backed ArkTS callback (supports async functions returning Promises). |
+| `ark.createProxy(spec)` | Creates an ArkTS duck-typing listener/interface object with revocable methods. |
 | `ark.backtrace([mode])` | Returns stack text and parsed frames. The `symbols` mode can include asynchronous frames. |
 | `ark.names(object)` | Lists property names on an object or namespace. |
 | `ark.methods(object)` | Lists instance methods along the prototype chain. |
@@ -234,7 +251,7 @@ The global `Ark` object exposes the following API.
 | `Ark.records(moduleName)` | Returns record names synchronously for the specified module. |
 | `Ark.dispose()` | Rejects pending work, releases references and waits for scheduler cleanup. Restore all hooks first. |
 | `Ark.describe()` | Reports the VM, environment, main thread ID, hook count and scheduling state. |
-| `Ark.Reference` | A persistent reference to an ArkTS value. Call `release()` when finished. |
+| `Ark.Reference` / `Ark.Callback` / `Ark.Proxy` | Handle types for references, revocable callbacks and listener proxies. Unretained handles created inside `Ark.perform` are released automatically when the callback settles unless returned or retained. |
 
 ### Hook callbacks
 

@@ -15,7 +15,9 @@
 
 - 按模块路径加载模块、枚举导出
 - 读写属性、构造对象、调用实例/静态方法
-- 在 Frida 与 ArkTS 之间双向转换基本值和 Promise
+- 在 Frida 与 ArkTS 之间双向转换基本值、BigInt、二进制视图、Date/RegExp 和 Promise
+- 通过纯 NAPI 安全内省对象结构与快照（`inspect` / `dump`，不触发 getter）
+- 提供可撤销回调与接口代理（`callback` / `createProxy`）、自动句柄作用域与 `$` 前缀 Proxy 包装
 - hook ArkTS 方法和构造函数，调用原实现并恢复
 - 对 AOT 编译的方法做方法级 deopt，把入口交还解释器
 
@@ -29,7 +31,11 @@ src/
   enumerate.js  已加载模块与 record 枚举
   native.js     napi 与运行时导出绑定
   errors.js     napi 状态检查与异常提取
-  values.js     值转换与 ArkReference
+  handles.js    Ark.perform 自动句柄作用域跟踪
+  values.js     值转换（基本值/BigInt/二进制/Date/RegExp）与 ArkReference
+  callbacks.js  可撤销回调（ark.callback）与接口代理（ark.createProxy）
+  inspect.js    纯 NAPI 安全对象内省（inspect）与数据快照（dump）
+  wrap.js       `$` 前缀隔离的 ArkTS 对象 Proxy 包装
   layout.js     JSFunction 布局探测、快照/移植
   clone.js      运行时函数克隆与 native Method 查找
   hook.js       方法/构造 hook、原实现调用与异步上下文
@@ -115,8 +121,8 @@ Ark.perform(async (ark) => {
   const records = ark.records('entry');
   console.log(records);               // ['entry/src/main/ets/pages/Model', ...]
 
-  // 2. 用发现到的模块名和 record 名加载模块
-  const Model = ark.module('entry',
+  // 2. 用发现到的 record 名加载模块命名空间（默认自动推断当前/对应 HAP 的 moduleInfo）
+  const Model = ark.load(
     records.find((name) => name.endsWith('/Model')));
 
   // 3. 取导出（类/函数/对象）
@@ -147,7 +153,7 @@ let systemDateTime;
 let timeHook;
 
 Ark.perform((ark) => {
-  systemDateTime = ark.module(ark.moduleName(), '@ohos.systemDateTime');
+  systemDateTime = ark.retain(ark.load('@ohos.systemDateTime'));
   console.log(ark.methods(systemDateTime)); // 包含 getCurrentTime
 
   const getCurrentTime = ark.property(systemDateTime, 'getCurrentTime');
@@ -171,47 +177,53 @@ Ark.perform((ark) => {
 因此可以直接调用 napi 能力，不需要额外的加锁或调度。已经在 ArkTS 线程上时，
 可以用同步的 `Ark.performNow` 直接执行（见下方 API 表）。
 
-## 如何填写 moduleInfo 与 path
+## 如何填写 path 与 moduleInfo
 
 > 不熟悉方舟的模块、导出、命名空间、record 这些概念？先读
 > [方舟运行时抽象模型速览](docs/arkts-model.md)。
 
-`ark.module(moduleInfo, path)` 的两个参数对应应用包里的两层命名，第一次使用时最容易卡在这里。
-现在可以先用接口从运行时直接查出来：
+`ark.load(path, [moduleInfo])` 底层统一调用 `napi_load_module_with_info(env, path, module_info)`：
 
 ```js
 Ark.perform((ark) => {
   ark.bundleName();       // 当前 bundleName，例如 'com.h7.sideapp'
   ark.moduleName();       // 当前模块名，例如 'entry'
-  ark.modules();          // 运行时已加载的模块名，例如 ['entry']
+  ark.modules();          // 运行时已加载的 HAP/HSP 模块名，例如 ['entry']
   ark.records('entry');   // 该模块的全部 record 名，直接作为 path
 });
 ```
 
-- **moduleInfo**：完整形式是 `"<bundleName>/<moduleName>"`；`ark.module` 也接受只写
-  `moduleName`，会自动补上当前 `bundleName`
-- **path**：直接用 `ark.records(moduleName)` 返回的字符串，例如
-  `entry/src/main/ets/pages/Model`
+- **path**：要加载的模块标识符（与 ArkTS `import ... from '<path>'` 对应）：
+  - 应用源码 record：直接用 `ark.records(moduleName)` 返回的字符串，例如 `entry/src/main/ets/pages/Model`
+  - 系统 API 模块：例如 `@ohos.deviceInfo`、`@ohos.systemDateTime`
+  - HAR / HSP / ohpm 包名：例如 `har_name`、`hsp_name`、`@ohos/axios`
+  - 应用 Native `.so` 模块：例如 `libentry.so`
+- **moduleInfo（可选）**：宿主 HAP/HSP 上下文，完整形式是 `"<bundleName>/<moduleName>"`，也接受只写 `moduleName`（自动补当前 `bundleName`）。
+  - 省略时：系统 API（`@ohos.*` / `@system.*` / `@arkts.*` / `@kit.*`）传 `NULL`；应用 record 会按路径首段匹配已加载的 HAP/HSP，否则默认使用当前 HAP（`bundleName/moduleName`）。
+  - 加载 **HAR / HSP / ohpm 包** 或 **应用 Native `.so`** 时，若需显式指定，填**引用它的宿主 HAP（或 HSP）**的 `moduleInfo`（通常是 `'entry'` 或 `'com.example.app/entry'`）。
 
 ### 手工推导（接口不适用时）
 
 `moduleInfo`：
 
 - `bundleName`：应用包名，见工程的 `AppScope/app.json5`
-- `moduleName`：HAP 模块名，见模块 `module.json5` 里的 `name`，常见是 `entry`
+- `moduleName`：宿主 HAP/HSP 模块名，见模块 `module.json5` 里的 `name`，常见是 `entry`
 
 `path` 等于源文件相对工程根目录的路径（去掉扩展名，模块目录名在最前）：
 
-| 源码文件 | path |
-| --- | --- |
-| `entry/src/main/ets/pages/Model.ets` | `entry/src/main/ets/pages/Model` |
-| `library/src/main/ets/utils/Format.ets`（HAR/HSP） | `library/src/main/ets/utils/Format` |
+| 目标类型 | `path` 示例 | `moduleInfo` |
+| --- | --- | --- |
+| HAP 源码文件 (`entry/src/main/ets/pages/Model.ets`) | `entry/src/main/ets/pages/Model` | 可省略，或 `'entry'` / `'bundleName/entry'` |
+| HAR / HSP 源码或包名 | `library/src/main/ets/utils/Format` / `har_name` / `hsp_name` | 宿主 HAP/HSP（如 `'entry'`） |
+| ohpm 依赖包 | `@ohos/axios` | 宿主 HAP/HSP（如 `'entry'`） |
+| 应用 Native 模块 | `libentry.so` | 宿主 HAP/HSP（如 `'entry'`） |
+| 系统 API | `@ohos.deviceInfo` | 可省略（传 `NULL`） |
 
 ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 `entry/ets/entryability/EntryAbility` 或 `entry/src/main/ets/entryability/EntryAbility`。
 
 已安装应用可以用 `hdc shell bm dump -n <bundleName>` 确认包名与模块名；
-加载失败时 `ark.module` 会抛出 `load module <path>: ...`，里面带有实际尝试的路径。
+加载失败时 `ark.load` 会抛出 `load module <path>: ...`，里面带有实际尝试的路径。
 
 ### 限制
 
@@ -226,16 +238,24 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 
 | API | 说明 |
 | --- | --- |
-| `ark.module(moduleInfo, path)` | 加载模块，返回模块命名空间引用；`moduleInfo` 也可以只写模块名（自动补当前 bundleName） |
+| `ark.load(path, [moduleInfo])` | 通过 `napi_load_module_with_info` 加载系统 API（`@ohos.*`）、应用 record、HAR/HSP/ohpm 包或应用 `.so`，返回模块命名空间引用；省略 `moduleInfo` 时自动推断 |
+| `ark.global()` / `ark.getContext()` | 获取 `globalThis` 引用 / 调用 `globalThis.getContext()` |
+| `ark.apiVersion()` / `ark.osVersion()` | 读取 `@ohos.deviceInfo` 的 `sdkApiVersion` 与 `osFullName` |
 | `ark.use(namespace, name)` | 从已加载的命名空间取导出（类/函数/对象） |
-| `ark.use(moduleInfo, path, name)` | 加载并取导出的简写；省略 `name` 返回命名空间；`moduleInfo` 同样支持只写模块名 |
+| `ark.use(path, name, [moduleInfo])` | 加载并取导出的简写；省略 `name` 返回命名空间；`moduleInfo` 可省略或只写模块名 |
 | `ark.bundleName()` | 当前应用 bundleName（运行时 `JSNApi::GetBundleName`） |
 | `ark.moduleName()` | 当前执行模块名（运行时 `JSNApi::GetModuleName`） |
-| `ark.modules()` | 运行时已加载的模块名列表（另含当前模块） |
-| `ark.records([moduleName])` | 列出某模块（默认当前模块）的全部 record 名，结果可直接作为 `ark.module` 的 `path` |
+| `ark.modules()` | 运行时已加载的 HAP/HSP 模块名列表（另含当前模块） |
+| `ark.records([moduleName])` | 列出某模块（默认当前模块）的全部 record 名，结果可直接作为 `ark.load` 的 `path` |
 | `ark.property(object, name)` | 读属性（基本值直接返回，对象返回引用） |
 | `ark.cast(value)` | 把值包装成引用（已是引用时原样返回） |
-| `ark.retain(value)` | 同 `ark.cast`，返回持久引用 |
+| `ark.retain(value)` | 从当前 `Ark.perform` 句柄作用域中保留引用/回调/代理，避免回调结束时被自动释放 |
+| `ark.wrap(value)` | 返回 `$` 前缀隔离的 Proxy 包装（`$get`/`$set`/`$inspect`/`$dump`/`$new`/`$super`/`$bytes`/`$hook`/`$retain`/`$release`，非 `$` 属性直接转发方法调用） |
+| `ark.inspect(object, [options])` | 沿原型链安全枚举成员元数据（不触发 getter），支持 `ownOnly`/`offset`/`limit`/`maxStringBytes`/`maxDepth` |
+| `ark.dump(object, [options])` | 递归导出安全数据快照（不触发 getter，处理循环引用、BigInt、二进制预览、Date 与截断预算） |
+| `ark.bytes(object, [offset, length])` / `ark.writeBytes(object, data, [offset])` | 原地读写 ArkTS `ArrayBuffer`/`TypedArray`/`DataView` 字节 |
+| `ark.callback(fn, [name])` | 把 Frida 函数包装为基于 `Proxy.revocable` 的可撤销 ArkTS 回调（支持 async 返回 Promise） |
+| `ark.createProxy(spec)` | 构造带可撤销方法的 ArkTS 接口/监听器代理对象 |
 | `ark.backtrace([mode])` | `'raw'`（默认）返回运行时 `Error` 的原始栈文本与帧；`'symbols'` 用 libunwinder 展开当前线程并格式化，必要时追加异步栈 |
 | `ark.names(object)` | 枚举属性名（模块命名空间也能枚举） |
 | `ark.methods(object)` | 枚举实例方法（沿原型链） |
@@ -262,7 +282,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | `Ark.records(moduleName)` | 同步返回模块的 record 名列表，需显式指定模块 |
 | `Ark.dispose()` | 拒绝未完成桥接任务、清理引用并等待调度句柄 finalize（需先 restore 所有 hook） |
 | `Ark.describe()` | env/vm/hook 计数、pending、running、主线程 id 的快照 |
-| `Ark.Reference` | 持久引用类型，跨回调传值用 |
+| `Ark.Reference` / `Ark.Callback` / `Ark.Proxy` | 持久引用、可撤销回调与接口代理类型；`Ark.perform` 回调内新建但未返回/未 `retain` 的句柄会在回调结束时自动释放 |
 
 ### hook 回调
 

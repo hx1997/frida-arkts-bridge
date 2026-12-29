@@ -111,7 +111,7 @@ export default Probe;
 | 应用打包 | HAP 的 `module.json` `name` | `entry` | `moduleInfo` 的 `moduleName` |
 | 运行时 | `.abc` 文件（`JSPandaFile`） | `entry/ets/modules.abc` | 加载单位，不直接暴露 |
 | 运行时 | record（一个源文件的编译单元） | `entry/src/main/ets/pages/Model` | `path` 指向它 |
-| 语言 | 模块 / 模块命名空间 | `import * as Model from './Model'` | `ark.module()` 的返回值 |
+| 语言 | 模块 / 模块命名空间 | `import * as Model from './Model'` | `ark.load()` 的返回值 |
 
 **HAP / HAR / HSP** 是打包层面的概念：
 
@@ -123,8 +123,8 @@ export default Probe;
 
 | 语言层 | 运行时层实体 | bridge API | 说明 |
 | --- | --- | --- | --- |
-| 模块 | record（在 `JSPandaFile` 中） | `ark.module(moduleInfo, path)` | `path` 定位 record；执行后**返回语言层的命名空间引用** |
-| 模块命名空间 | `SourceTextModule` 的导出表 | `ark.module()` 的返回值 | 只读、可枚举 |
+| 模块 | record（在 `JSPandaFile` 中） | `ark.load(path, [moduleInfo])` | `path` 定位 record（或系统/包/native 模块）；执行后**返回语言层的命名空间引用** |
+| 模块命名空间 | `SourceTextModule` 的导出表 | `ark.load()` 的返回值 | 只读、可枚举 |
 | 导出（具名/default） | record 导出表里的条目 | `ark.use(ns, 'Probe')`、`ark.property` | |
 | 导出名集合 | 命名空间的属性 | `ark.names(ns)` | 对应可枚举属性名 |
 | 类 | 构造函数（`JSFunction`） | `ark.use` 得到的引用 | |
@@ -134,13 +134,11 @@ export default Probe;
 | 函数值（含缓存引用） | `JSFunction` 对象（`Method` + 代码入口） | `ark.invoke(fn, this, ...)`、`ark.hook` | hook 改的是运行时对象 |
 | AOT 编译 | `Method` 的 AOT 位与代码入口 | `ark.deopt(fn)` | 纯运行时机制 |
 
-关键的一点：**`ark.module()` 的输入是运行时标识（`path` 指向 record），输出是语言层对象
-（模块命名空间）**。所以「加载的是 record」和「返回模块命名空间」并不矛盾，它们分别描述
-输入和输出两侧。
+关键的一点：**`ark.load()` 的输入是模块标识符（应用源码场景下 `path` 指向 record，也可为 `@ohos.*` 系统模块、HAR/HSP/ohpm 包名或应用 `.so`），输出是语言层对象（模块命名空间）**。所以「加载的是 record」和「返回模块命名空间」并不矛盾，它们分别描述输入和输出两侧。
 
-## moduleInfo 与 path 的解析（运行时层细节）
+## path 与 moduleInfo 的解析（运行时层细节）
 
-`ark.module(moduleInfo, path)` 最终调用 napi 的 `napi_load_module_with_info`，运行时侧逻辑在
+`ark.load(path, [moduleInfo])` 最终调用 napi 的 `napi_load_module_with_info`，运行时侧逻辑在
 `ecmascript/module/napi_module_loader.cpp`：
 
 1. `moduleInfo`（如 `com.example.myapp/entry`）按第一个 `/` 切分，取后面部分作为**模块名**
