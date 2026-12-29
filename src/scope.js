@@ -269,7 +269,7 @@ function context(env, vm, threadId, handleScope = null) {
       return dumpValue(env, object, options);
     },
 
-    bytes(object, offset, length) {
+    readBytes(object, offset, length) {
       return readBytes(env, object, offset, length);
     },
 

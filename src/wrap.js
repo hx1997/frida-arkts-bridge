@@ -51,7 +51,7 @@ function invokeSuper(env, receiver, methodName, args, scope) {
 
 // Wrap an ArkReference in a `$`-namespaced Proxy:
 // - `$`-prefixed operations stay on the bridge (`$get`, `$set`, `$inspect`,
-//   `$dump`, `$new`, `$super`, `$bytes`, `$hook`, `$retain`, `$release`, ...).
+//   `$dump`, `$new`, `$super`, `$readBytes`, `$hook`, `$retain`, `$release`, ...).
 // - All other string properties forward directly as ArkTS method calls.
 // - `then`, `toJSON`, and Symbols stay local so `await` never misidentifies
 //   a wrapped object as a Promise thenable.
@@ -141,7 +141,7 @@ function wrapReference(ark, target) {
         'instanceof');
       return res.readU8() !== 0;
     },
-    $bytes(offset, length) {
+    $readBytes(offset, length) {
       return readBytes(env, ref, offset, length);
     },
     $writeBytes(data, offset) {
