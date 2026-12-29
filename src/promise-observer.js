@@ -52,7 +52,7 @@ function observe(env, value, notify) {
       'promise callback function');
     const empty = out(slot => bindings.createObject(env, slot), 'proxy handler');
     const pair = call(env, proxyType, revocable, [fn, empty]);
-    observer.revokers.push(new ArkReference(env, property(env, pair, 'revoke')));
+    observer.revokers.push(new ArkReference(env, property(env, pair, 'revoke'), false));
     return property(env, pair, 'proxy');
   }
 

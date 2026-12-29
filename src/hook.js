@@ -3,6 +3,7 @@
 const state = require('./state');
 const { bindings, utf8Length } = require('./native');
 const { check, out } = require('./errors');
+const { HandleScope } = require('./handles');
 const { argumentsArray, toValue, fromValue, ArkReference } = require('./values');
 const { functionLayout, snapshotWords, restoreWords } = require('./layout');
 const { cloneFunction, nativeMethod } = require('./clone');
@@ -18,6 +19,7 @@ function releaseCall(call, native = true) {
   for (const reference of call.refs) {
     const ref = reference.ref;
     reference.ref = null;
+    reference._released = true;
     if (native && ref !== null) check(bindings.deleteReference(reference.env, ref), 'release async hook context');
   }
 }
@@ -60,10 +62,14 @@ function install(env, vm, receiver, name, replacement) {
     }
     constructorMethod = nativeMethod(vm, constructorKind);
   }
-  const original = new ArkReference(env, originalValue);
-  const clone = new ArkReference(env, cloneValue);
+  const original = new ArkReference(env, originalValue, false);
+  const clone = new ArkReference(env, cloneValue, false);
   const callback = new NativeCallback((callEnv, info) => {
     let asyncCall = null;
+    const hookScope = new HandleScope();
+    const prevScope = state.activeScope;
+    state.activeScope = hookScope;
+    let isAsyncResult = false;
     try {
       const count = Memory.alloc(Process.pointerSize);
       count.writeU64(0);
@@ -81,7 +87,7 @@ function install(env, vm, receiver, name, replacement) {
       for (let i = 0; i < length; i++) {
         rawArgs.push(argv.add(i * Process.pointerSize).readPointer());
       }
-      const args = rawArgs.map(value => fromValue(callEnv, value));
+      const args = rawArgs.map(value => fromValue(callEnv, value, hookScope));
       const originalArgs = args.slice();
       const self = thisArg.readPointer();
       let newTarget = ptr(0);
@@ -127,7 +133,7 @@ function install(env, vm, receiver, name, replacement) {
           result = out(slot => bindings.callFunction(callEnv, reflect, construct, 3,
             argumentsArray(callEnv, [functionValue, args, targetValue]), slot), 'construct original');
         }
-        const value = fromValue(callEnv, result);
+        const value = fromValue(callEnv, result, hookScope);
         if (!newTarget.isNull()) constructed = value;
         return value;
       };
@@ -151,20 +157,25 @@ function install(env, vm, receiver, name, replacement) {
         return toValue(callEnv, constructed);
       }
       if (result instanceof Promise) {
-        const savedClone = new ArkReference(callEnv, clone.value(callEnv));
-        const savedTarget = newTarget.isNull() ? null : new ArkReference(callEnv, newTarget);
-        const receiver = newTarget.isNull() ? fromValue(callEnv, self) : undefined;
+        isAsyncResult = true;
+        const savedClone = new ArkReference(callEnv, clone.value(callEnv), false);
+        const savedTarget = newTarget.isNull() ? null : new ArkReference(callEnv, newTarget, false);
+        const receiver = newTarget.isNull() ? fromValue(callEnv, self, null) : undefined;
         const refs = [savedClone];
         if (savedTarget !== null) refs.push(savedTarget);
         if (receiver instanceof ArkReference) refs.push(receiver);
         asyncCall = { clone: savedClone, newTarget: savedTarget, receiver, refs };
         calls.add(asyncCall);
         const finish = () => {
-          state.perform(() => releaseCall(asyncCall)).catch(error => {
-            if (!state.disposed) console.error(error);
-          });
+          state.perform(() => releaseCall(asyncCall))
+            .then(() => hookScope.disposeAsync())
+            .catch(error => {
+              if (!state.disposed) console.error(error);
+            });
         };
         Promise.prototype.then.call(result, finish, finish);
+      } else {
+        hookScope.escape(result);
       }
       return toValue(callEnv, result);
     } catch (error) {
@@ -173,6 +184,9 @@ function install(env, vm, receiver, name, replacement) {
       bindings.throwError(callEnv, ptr(0),
         Memory.allocUtf8String(String(error.message || error)));
       return ptr(0);
+    } finally {
+      state.activeScope = prevScope;
+      if (!isAsyncResult) hookScope.disposeSync(callEnv);
     }
   }, 'pointer', ['pointer', 'pointer']);
 
@@ -181,7 +195,7 @@ function install(env, vm, receiver, name, replacement) {
     : bindings.createFunction(env, key, utf8Length(name), callback, ptr(0), slot),
   'create hook wrapper');
   const functionValue = createWrapper(callback);
-  const wrapper = new ArkReference(env, functionValue);
+  const wrapper = new ArkReference(env, functionValue, false);
   layout.object = original.value(env).readPointer();
   const originalWords = snapshotWords(layout.object, layout.copySize);
 

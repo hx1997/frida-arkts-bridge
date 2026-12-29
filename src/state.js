@@ -18,6 +18,7 @@ module.exports = {
   hooks: new Set(),
   resolvedEngineMethods: new Map(),
   resolvedVms: new Map(),
+  activeScope: null,
   perform: null,
   contextFactory: null
 };

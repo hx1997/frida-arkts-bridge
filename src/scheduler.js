@@ -3,6 +3,7 @@
 const state = require('./state');
 const { bindings } = require('./native');
 const { check, out } = require('./errors');
+const { HandleScope } = require('./handles');
 const promises = require('./promise');
 const values = require('./values');
 const hooks = require('./hook');
@@ -101,6 +102,32 @@ function vmFromEnv(env) {
   return vm;
 }
 
+function invokeInScope(env, vm, threadId, callback) {
+  const handleScope = new HandleScope();
+  const prevScope = state.activeScope;
+  state.activeScope = handleScope;
+  let result;
+  let isAsync = false;
+  try {
+    result = callback(state.contextFactory(env, vm, threadId, handleScope));
+    if (result instanceof Promise) {
+      isAsync = true;
+      return result.then(
+        value => {
+          handleScope.escape(value);
+          return handleScope.disposeAsync().then(() => value);
+        },
+        error => handleScope.disposeAsync().then(() => { throw error; })
+      );
+    }
+    handleScope.escape(result);
+    return result;
+  } finally {
+    state.activeScope = prevScope;
+    if (!isAsync) handleScope.disposeSync(env);
+  }
+}
+
 function run(env, threadId) {
   const vm = vmFromEnv(env);
   if (state.env !== null && !state.env.equals(env)) {
@@ -116,7 +143,7 @@ function run(env, threadId) {
     while (state.pending.length !== 0) {
       const { callback, resolve, reject } = state.pending.shift();
       try {
-        resolve(callback(state.contextFactory(env, vm, threadId)));
+        resolve(invokeInScope(env, vm, threadId, callback));
       } catch (error) {
         reject(error);
       }
@@ -348,8 +375,7 @@ function performNow(callback) {
     if (!isMainThread()) {
       throw new Error('Ark.performNow must be called on the ArkTS thread');
     }
-    return callback(state.contextFactory(state.env, state.vm,
-      Process.getCurrentThreadId()));
+    return invokeInScope(state.env, state.vm, Process.getCurrentThreadId(), callback);
   }
   if (state.env === null || state.vm === null || !isMainThread()) {
     throw new Error('Ark.performNow must be called on the ArkTS thread');
@@ -359,7 +385,7 @@ function performNow(callback) {
   const threadId = Process.getCurrentThreadId();
   const scope = out(slot => bindings.openScope(env, slot), 'open handle scope');
   try {
-    return callback(state.contextFactory(env, vm, threadId));
+    return invokeInScope(env, vm, threadId, callback);
   } finally {
     check(bindings.closeScope(env, scope), 'close handle scope');
   }

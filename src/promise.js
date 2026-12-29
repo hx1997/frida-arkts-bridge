@@ -55,7 +55,7 @@ function fromArk(env, value) {
   }
 
   const { ArkReference } = require('./values');
-  const record = { env, reference: new ArkReference(env, value), pending: true };
+  const record = { env, reference: new ArkReference(env, value, false), pending: true };
   let controller;
   const promise = new Promise((resolve, reject) => {
     controller = { resolve, reject };
@@ -112,7 +112,7 @@ function toArk(env, promise) {
   const value = out(slot => bindings.createPromise(env, deferred, slot), 'create promise');
   const record = {
     env,
-    reference: new ArkReference(env, value),
+    reference: new ArkReference(env, value, false),
     deferred: deferred.readPointer(),
     source: promise
   };
