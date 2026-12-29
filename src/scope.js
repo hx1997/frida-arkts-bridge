@@ -1,20 +1,30 @@
 'use strict';
 
 const state = require('./state');
-const { bindings, utf8Length } = require('./native');
+const { bindings } = require('./native');
 const { check, out } = require('./errors');
 const {
-  argumentsArray, toValue, fromValue, ArkReference
+  argumentsArray,
+  toValue,
+  fromValue,
+  readBytes,
+  writeBytes,
+  unwrapHandle,
+  trackInScope,
+  ArkReference
 } = require('./values');
 const { functionLayout } = require('./layout');
 const deopt = require('./deopt');
 const hooks = require('./hook');
 const enumerate = require('./enumerate');
 const backtrace = require('./backtrace');
+const callbacks = require('./callbacks');
+const { inspectObject, dumpValue } = require('./inspect');
+const { wrapReference } = require('./wrap');
 
 // Everything in this module runs on the ArkTS thread inside a handle scope.
 // The returned object is the `ark` scope handed to Ark.perform callbacks.
-function context(env, vm, threadId) {
+function context(env, vm, threadId, handleScope = null) {
   function property(object, name) {
     const key = Memory.allocUtf8String(name);
     return out(slot => bindings.getProperty(env, toValue(env, object), key, slot),
@@ -56,7 +66,7 @@ function context(env, vm, threadId) {
       check(bindings.getArrayLength(env, names, length), 'method name count');
       for (let i = 0; i < length.readU32(); i++) {
         const key = out(slot => bindings.getElement(env, names, i, slot), 'method name');
-        const name = fromValue(env, key);
+        const name = fromValue(env, key, state.activeScope || handleScope);
         if (seen.has(name)) continue;
         seen.add(name);
         const descriptor = invoke(descriptorOf, holder, key);
@@ -68,10 +78,43 @@ function context(env, vm, threadId) {
     return methods;
   }
 
+  function isSystemSpecifier(spec) {
+    return /^@(?:ohos|system|arkts|kit)[.:]/.test(spec);
+  }
+
+  function defaultModuleInfo(spec) {
+    if (isSystemSpecifier(spec)) return null;
+    if (!spec.startsWith('@')) {
+      const slash = spec.indexOf('/');
+      if (slash > 0) {
+        const head = spec.slice(0, slash);
+        try {
+          if (enumerate.modules(vm).includes(head)) return moduleInfoOf(head);
+        } catch (_) {
+          // Fall back to the active module below.
+        }
+      }
+    }
+    return moduleInfoOf(enumerate.currentModuleName(vm));
+  }
+
   function load(path, moduleInfo) {
+    if (path === undefined || path === null || String(path).length === 0) {
+      throw new TypeError('ark.load requires a module path');
+    }
+    const spec = String(path);
+    let infoText;
+    if (moduleInfo === undefined) {
+      infoText = defaultModuleInfo(spec);
+    } else if (moduleInfo === null || moduleInfo === '') {
+      infoText = null;
+    } else {
+      infoText = moduleInfoOf(moduleInfo);
+    }
+    const infoPtr = infoText === null ? ptr(0) : Memory.allocUtf8String(infoText);
     return out(slot => bindings.loadModule(env,
-      Memory.allocUtf8String(path), Memory.allocUtf8String(moduleInfo), slot),
-    `load module ${path}`);
+      Memory.allocUtf8String(spec), infoPtr, slot),
+    `load module ${spec}`);
   }
 
   function hook(receiver, name, replacement) {
@@ -89,7 +132,7 @@ function context(env, vm, threadId) {
     check(bindings.getArrayLength(env, list, length), 'own name count');
     for (let i = 0; i < length.readU32(); i++) {
       const entry = out(slot => bindings.getElement(env, list, i, slot), 'own name');
-      if (fromValue(env, entry) === name) return true;
+      if (fromValue(env, entry, state.activeScope || handleScope) === name) return true;
     }
     return false;
   }
@@ -107,10 +150,15 @@ function context(env, vm, threadId) {
     return text.indexOf('/') === -1 ? `${bundleName()}/${text}` : text;
   }
 
+  function refOf(raw) {
+    return trackInScope(new ArkReference(env, raw), state.activeScope || handleScope);
+  }
+
   const ark = {
     env,
     vm,
     threadId,
+    _scope: handleScope,
 
     bundleName() {
       return bundleName();
@@ -127,33 +175,65 @@ function context(env, vm, threadId) {
     },
 
     // Record names of one module (defaults to the current one). Returned
-    // strings are already normalized OhmUrl paths accepted by `module`.
+    // strings are already normalized OhmUrl paths accepted by `load`.
     records(moduleName) {
       return enumerate.records(vm, moduleName);
     },
 
-    module(moduleInfo, path) {
-      return new ArkReference(env, load(path, moduleInfoOf(moduleInfo)));
+    // Load a module specifier via napi_load_module_with_info and return its
+    // namespace. `path` can be a system API (`@ohos.deviceInfo`), an app
+    // record (`entry/src/main/ets/pages/Model`), a HAR/HSP package name, or a
+    // native `.so` module. `moduleInfo` is optional (`bundleName/moduleName`
+    // or just `moduleName`): omitted uses NULL for system APIs and infers the
+    // hosting HAP/HSP module for app specifiers.
+    load(path, moduleInfo) {
+      return refOf(load(path, moduleInfo));
     },
 
-    // use(namespace, name) mirrors Java.use after a module has been loaded;
-    // use(moduleInfo, path, name) is the short form.
-    use(first, second, third) {
-      if (first instanceof ArkReference) {
-        return new ArkReference(env, property(toValue(env, first), second));
+    global() {
+      return refOf(out(slot => bindings.getGlobal(env, slot), 'get global object'));
+    },
+
+    getContext() {
+      const global = out(slot => bindings.getGlobal(env, slot), 'get global object');
+      const fn = property(global, 'getContext');
+      if (valueKind(fn) !== 7) return null;
+      const result = out(slot => bindings.callFunction(env, global, fn, 0, ptr(0), slot),
+        'getContext');
+      return fromValue(env, result, state.activeScope || handleScope);
+    },
+
+    apiVersion() {
+      const info = load('@ohos.deviceInfo');
+      return fromValue(env, property(info, 'sdkApiVersion'), state.activeScope || handleScope);
+    },
+
+    osVersion() {
+      const info = load('@ohos.deviceInfo');
+      return fromValue(env, property(info, 'osFullName'), state.activeScope || handleScope);
+    },
+
+    // use(namespace, name) extracts an export from a loaded namespace;
+    // use(path, name, [moduleInfo]) loads the module and extracts the export
+    // (omit `name` to return the namespace itself).
+    use(target, name, moduleInfo) {
+      const unwrapped = unwrapHandle(target);
+      if (unwrapped instanceof ArkReference) {
+        return refOf(property(toValue(env, unwrapped), name));
       }
-      const namespace = load(second, moduleInfoOf(first));
-      return third === undefined ? new ArkReference(env, namespace) :
-        new ArkReference(env, property(namespace, third));
+      const namespace = load(target, moduleInfo);
+      return name === undefined ? refOf(namespace) :
+        refOf(property(namespace, name));
     },
 
     property(object, name) {
-      return fromValue(env, property(object, name));
+      return fromValue(env, property(object, name), state.activeScope || handleScope);
     },
 
     cast(value) {
-      return value instanceof ArkReference ? value :
-        new ArkReference(env, toValue(env, value));
+      const unwrapped = unwrapHandle(value);
+      return unwrapped instanceof ArkReference ? unwrapped :
+        refOf(toValue(env, value));
     },
 
     backtrace(options) {
@@ -165,9 +245,44 @@ function context(env, vm, threadId) {
       return mode === 'raw' ? backtrace.raw(env) : backtrace.symbols(env);
     },
 
+    // Exempt an ArkReference, callback, proxy, or wrapped object from the
+    // current HandleScope so it remains valid after Ark.perform completes.
     retain(value) {
-      return value instanceof ArkReference ? value :
-        new ArkReference(env, toValue(env, value));
+      const unwrapped = unwrapHandle(value);
+      if (unwrapped !== null && typeof unwrapped === 'object' &&
+          typeof unwrapped.$retain === 'function') {
+        unwrapped.$retain();
+        return value;
+      }
+      return new ArkReference(env, toValue(env, value));
+    },
+
+    wrap(value) {
+      return wrapReference(ark, value);
+    },
+
+    inspect(object, options) {
+      return inspectObject(env, object, options);
+    },
+
+    dump(object, options) {
+      return dumpValue(env, object, options);
+    },
+
+    bytes(object, offset, length) {
+      return readBytes(env, object, offset, length);
+    },
+
+    writeBytes(object, data, offset) {
+      return writeBytes(env, object, data, offset);
+    },
+
+    callback(fn, name) {
+      return callbacks.createCallback(env, fn, name, state.activeScope || handleScope);
+    },
+
+    createProxy(spec) {
+      return callbacks.createProxy(env, spec, state.activeScope || handleScope);
     },
 
     names(object) {
@@ -186,7 +301,7 @@ function context(env, vm, threadId) {
       const result = [];
       for (let i = 0; i < length.readU32(); i++) {
         const name = out(slot => bindings.getElement(env, names, i, slot), 'property name');
-        const text = fromValue(env, name);
+        const text = fromValue(env, name, state.activeScope || handleScope);
         if (typeof text === 'string') result.push(text);
       }
       return result;
@@ -204,7 +319,7 @@ function context(env, vm, threadId) {
       const values = argumentsArray(env, args);
       const result = out(slot => bindings.newInstance(env, toValue(env, type),
         args.length, values, slot), 'construct');
-      return fromValue(env, result);
+      return fromValue(env, result, state.activeScope || handleScope);
     },
 
     call(receiver, name, ...args) {
@@ -212,14 +327,14 @@ function context(env, vm, threadId) {
       const values = argumentsArray(env, args);
       const result = out(slot => bindings.callFunction(env, toValue(env, receiver),
         method, args.length, values, slot), `call ${name}`);
-      return fromValue(env, result);
+      return fromValue(env, result, state.activeScope || handleScope);
     },
 
     invoke(fn, receiver, ...args) {
       const values = argumentsArray(env, args);
       const result = out(slot => bindings.callFunction(env, toValue(env, receiver),
         toValue(env, fn), args.length, values, slot), 'invoke function');
-      return fromValue(env, result);
+      return fromValue(env, result, state.activeScope || handleScope);
     },
 
     // Clear the method AOT flag and hand the entry back to the interpreter

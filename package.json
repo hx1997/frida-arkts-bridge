@@ -1,6 +1,6 @@
 {
   "name": "frida-arkts-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Frida bridge for ArkTS (OpenHarmony): module/export access, value conversion, method-entry hooks and AOT deopt",
   "main": "dist/arkts.js",
   "scripts": {
