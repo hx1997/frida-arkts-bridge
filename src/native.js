@@ -31,7 +31,13 @@ function api(module, name, result, args) {
   return new NativeFunction(module.getExportByName(name), result, args);
 }
 
+function tryApi(module, name, result, args) {
+  const address = module.findExportByName(name);
+  return address === null ? null : new NativeFunction(address, result, args);
+}
+
 const n = (name, result, args) => api(napi, name, result, args);
+const tryN = (name, result, args) => tryApi(napi, name, result, args);
 
 const bindings = {
   napi,
@@ -41,6 +47,10 @@ const bindings = {
   getGlobal: n('napi_get_global', 'int', ['pointer', 'pointer']),
   strictEquals: n('napi_strict_equals', 'int',
     ['pointer', 'pointer', 'pointer', 'pointer']),
+  instanceOf: tryN('napi_instanceof', 'int',
+    ['pointer', 'pointer', 'pointer', 'pointer']),
+  getPrototype: tryN('napi_get_prototype', 'int',
+    ['pointer', 'pointer', 'pointer']),
   loadModule: n('napi_load_module_with_info', 'int',
     ['pointer', 'pointer', 'pointer', 'pointer']),
   getProperty: n('napi_get_named_property', 'int',
@@ -51,6 +61,8 @@ const bindings = {
     ['pointer', 'pointer', 'pointer', 'pointer']),
   deleteProperty: n('napi_delete_property', 'int',
     ['pointer', 'pointer', 'pointer', 'pointer']),
+  defineProperties: tryN('napi_define_properties', 'int',
+    ['pointer', 'pointer', 'ulong', 'pointer']),
   getPropertyNames: n('napi_get_property_names', 'int',
     ['pointer', 'pointer', 'pointer']),
   getAllPropertyNames: n('napi_get_all_property_names', 'int',
@@ -74,12 +86,38 @@ const bindings = {
     ['pointer', 'pointer', 'ulong', 'pointer']),
   readString: n('napi_get_value_string_utf8', 'int',
     ['pointer', 'pointer', 'pointer', 'ulong', 'pointer']),
+  coerceToString: tryN('napi_coerce_to_string', 'int',
+    ['pointer', 'pointer', 'pointer']),
   createDouble: n('napi_create_double', 'int', ['pointer', 'double', 'pointer']),
   readDouble: n('napi_get_value_double', 'int', ['pointer', 'pointer', 'pointer']),
   getBoolean: n('napi_get_boolean', 'int', ['pointer', 'bool', 'pointer']),
   readBoolean: n('napi_get_value_bool', 'int', ['pointer', 'pointer', 'pointer']),
   getUndefined: n('napi_get_undefined', 'int', ['pointer', 'pointer']),
   getNull: n('napi_get_null', 'int', ['pointer', 'pointer']),
+  createBigIntInt64: tryN('napi_create_bigint_int64', 'int',
+    ['pointer', 'int64', 'pointer']),
+  createBigIntUint64: tryN('napi_create_bigint_uint64', 'int',
+    ['pointer', 'uint64', 'pointer']),
+  getValueBigIntInt64: tryN('napi_get_value_bigint_int64', 'int',
+    ['pointer', 'pointer', 'pointer', 'pointer']),
+  isDate: tryN('napi_is_date', 'int', ['pointer', 'pointer', 'pointer']),
+  createDate: tryN('napi_create_date', 'int', ['pointer', 'double', 'pointer']),
+  getDateValue: tryN('napi_get_date_value', 'int', ['pointer', 'pointer', 'pointer']),
+  isArrayBuffer: tryN('napi_is_arraybuffer', 'int', ['pointer', 'pointer', 'pointer']),
+  getArrayBufferInfo: tryN('napi_get_arraybuffer_info', 'int',
+    ['pointer', 'pointer', 'pointer', 'pointer']),
+  createArrayBuffer: tryN('napi_create_arraybuffer', 'int',
+    ['pointer', 'ulong', 'pointer', 'pointer']),
+  isTypedArray: tryN('napi_is_typedarray', 'int', ['pointer', 'pointer', 'pointer']),
+  getTypedArrayInfo: tryN('napi_get_typedarray_info', 'int',
+    ['pointer', 'pointer', 'pointer', 'pointer', 'pointer', 'pointer', 'pointer']),
+  createTypedArray: tryN('napi_create_typedarray', 'int',
+    ['pointer', 'int', 'ulong', 'pointer', 'ulong', 'pointer']),
+  isDataView: tryN('napi_is_dataview', 'int', ['pointer', 'pointer', 'pointer']),
+  getDataViewInfo: tryN('napi_get_dataview_info', 'int',
+    ['pointer', 'pointer', 'pointer', 'pointer', 'pointer', 'pointer']),
+  createDataView: tryN('napi_create_dataview', 'int',
+    ['pointer', 'ulong', 'pointer', 'ulong', 'pointer']),
   createReference: n('napi_create_reference', 'int',
     ['pointer', 'pointer', 'uint', 'pointer']),
   getReferenceValue: n('napi_get_reference_value', 'int',
