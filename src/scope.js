@@ -9,6 +9,7 @@ const {
   fromValue,
   readBytes,
   writeBytes,
+  isWrapped,
   unwrapHandle,
   trackInScope,
   ArkReference
@@ -151,7 +152,7 @@ function context(env, vm, threadId, handleScope = null) {
   }
 
   function refOf(raw) {
-    return trackInScope(new ArkReference(env, raw), state.activeScope || handleScope);
+    return wrapReference(trackInScope(new ArkReference(env, raw), state.activeScope || handleScope));
   }
 
   const ark = {
@@ -231,8 +232,9 @@ function context(env, vm, threadId, handleScope = null) {
     },
 
     cast(value) {
+      if (isWrapped(value)) return value;
       const unwrapped = unwrapHandle(value);
-      return unwrapped instanceof ArkReference ? unwrapped :
+      return unwrapped instanceof ArkReference ? wrapReference(unwrapped) :
         refOf(toValue(env, value));
     },
 
@@ -254,11 +256,18 @@ function context(env, vm, threadId, handleScope = null) {
         unwrapped.$retain();
         return value;
       }
-      return new ArkReference(env, toValue(env, value));
+      return wrapReference(new ArkReference(env, toValue(env, value)));
     },
 
     wrap(value) {
-      return wrapReference(ark, value);
+      if (isWrapped(value)) return value;
+      const unwrapped = unwrapHandle(value);
+      return unwrapped instanceof ArkReference ? wrapReference(unwrapped) :
+        refOf(toValue(env, value));
+    },
+
+    unwrap(value) {
+      return unwrapHandle(value);
     },
 
     inspect(object, options) {

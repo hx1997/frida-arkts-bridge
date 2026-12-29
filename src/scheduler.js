@@ -106,11 +106,14 @@ function vmFromEnv(env) {
 function invokeInScope(env, vm, threadId, callback) {
   const handleScope = new HandleScope();
   const prevScope = state.activeScope;
+  const prevArk = state.activeArk;
+  const ark = state.contextFactory(env, vm, threadId, handleScope);
   state.activeScope = handleScope;
+  state.activeArk = ark;
   let result;
   let isAsync = false;
   try {
-    result = callback(state.contextFactory(env, vm, threadId, handleScope));
+    result = callback(ark);
     if (result instanceof Promise) {
       isAsync = true;
       return result.then(
@@ -125,6 +128,7 @@ function invokeInScope(env, vm, threadId, callback) {
     return result;
   } finally {
     state.activeScope = prevScope;
+    state.activeArk = prevArk;
     if (!isAsync) handleScope.disposeSync(env);
   }
 }

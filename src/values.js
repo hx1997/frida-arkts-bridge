@@ -355,6 +355,16 @@ function toValue(env, value, visiting = null, depth = 0) {
   throw new TypeError('Unsupported ArkTS argument');
 }
 
+function isWrapped(value) {
+  return value !== null && value !== undefined &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    wrapperTargets.has(value);
+}
+
+function wrapTracked(ref) {
+  return state.wrapReference !== null ? state.wrapReference(ref) : ref;
+}
+
 function trackInScope(ref, scope) {
   const targetScope = scope !== undefined ? scope : state.activeScope;
   if (targetScope !== null && targetScope !== undefined) {
@@ -403,7 +413,7 @@ function fromValue(env, value, scope, seenArrays = null) {
       }
       const array = Memory.alloc(1);
       check(bindings.isArray(env, value, array), 'is array');
-      if (array.readU8() === 0) return trackInScope(new ArkReference(env, value), scope);
+      if (array.readU8() === 0) return wrapTracked(trackInScope(new ArkReference(env, value), scope));
 
       const activeSeen = seenArrays === null ? [] : seenArrays;
       const eq = Memory.alloc(1);
@@ -427,7 +437,7 @@ function fromValue(env, value, scope, seenArrays = null) {
       }
       return items;
     }
-    default: return trackInScope(new ArkReference(env, value), scope);
+    default: return wrapTracked(trackInScope(new ArkReference(env, value), scope));
   }
 }
 
@@ -580,6 +590,7 @@ module.exports = {
   probeBinaryValue,
   readNapiString,
   registerWrapper,
+  isWrapped,
   unwrapHandle,
   trackInScope,
   ArkReference,

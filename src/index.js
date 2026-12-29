@@ -6,20 +6,22 @@
 // REPL can complete `ark.` (the real scope is the callback parameter).
 //
 //   Ark.perform((ark) => {
-//     const Model = ark.load('entry/src/main/ets/pages/Model');
-//     const Probe = ark.use(Model, 'Probe');
-//     const probe = ark.construct(Probe, 5);
-//     const hook = ark.hook(probe, 'add', (call) => call.callOriginal(call.args[0]) + 1);
+//     const Probe = ark.use('entry/src/main/ets/pages/Model', 'Probe');
+//     const probe = Probe.$new(5);
+//     const hook = probe.$hook('add', (call) => call.callOriginal(call.args[0]) + 1);
+//     console.log(probe.add(7));
 //   });
 
 const state = require('./state');
 const { ArkReference, unwrapHandle } = require('./values');
 const { ArkCallback, ArkProxy } = require('./callbacks');
+const { wrapReference } = require('./wrap');
 const scheduler = require('./scheduler');
 const createScope = require('./scope');
 
 state.perform = scheduler.perform;
 state.contextFactory = createScope;
+state.wrapReference = wrapReference;
 
 const VERSION = '0.3.0';
 

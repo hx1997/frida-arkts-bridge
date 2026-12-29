@@ -10,10 +10,20 @@ const {
   readBytes,
   writeBytes,
   registerWrapper,
+  isWrapped,
   unwrapHandle,
   ArkReference
 } = require('./values');
 const { inspectObject, dumpValue, classNameOf } = require('./inspect');
+
+function activeArk(ref) {
+  if (state.activeArk !== null) return state.activeArk;
+  if (state.vm !== null && state.contextFactory !== null) {
+    return state.contextFactory(ref.env, state.vm,
+      Process.getCurrentThreadId(), state.activeScope);
+  }
+  throw new Error('ArkTS bridge is not active');
+}
 
 // Invoke a method found on the prototype chain above `receiver`'s own prototype
 // while binding `this` to `receiver`.
@@ -49,22 +59,27 @@ function invokeSuper(env, receiver, methodName, args, scope) {
   return fromValue(env, result, scope);
 }
 
-// Wrap an ArkReference in a `$`-namespaced Proxy:
+// Wrap an ArkReference in a `$`-namespaced Proxy whose target is the
+// ArkReference itself (`proxy instanceof Ark.Reference === true`):
 // - `$`-prefixed operations stay on the bridge (`$get`, `$set`, `$inspect`,
-//   `$dump`, `$new`, `$super`, `$readBytes`, `$hook`, `$retain`, `$release`, ...).
+//   `$dump`, `$new`, `$super`, `$readBytes`, `$writeBytes`, `$hook`, `$retain`,
+//   `$release`, `$unwrap`, `$ref`, ...).
 // - All other string properties forward directly as ArkTS method calls.
 // - `then`, `toJSON`, and Symbols stay local so `await` never misidentifies
 //   a wrapped object as a Promise thenable.
-function wrapReference(ark, target) {
+function wrapReference(target) {
+  if (isWrapped(target)) return target;
   const raw = unwrapHandle(target);
-  const ref = raw instanceof ArkReference ? raw : ark.cast(raw);
-  const env = ark.env;
-  const scope = ark._scope;
+  if (!(raw instanceof ArkReference)) {
+    throw new TypeError('wrapReference expects an ArkReference');
+  }
+  const ref = raw;
+  const env = ref.env;
 
   let cachedClassName = null;
   let superProxy = null;
 
-  const facade = {
+  const meta = {
     $ref: ref,
     $unwrap() {
       return ref;
@@ -74,25 +89,25 @@ function wrapReference(ark, target) {
       return cachedClassName;
     },
     $get(name) {
-      return ark.property(ref, String(name));
+      return activeArk(ref).property(ref, String(name));
     },
     $set(name, value) {
-      ark.set(ref, String(name), value);
+      activeArk(ref).set(ref, String(name), value);
     },
     $has(name) {
-      return ark.hasOwn(ref, String(name));
+      return activeArk(ref).hasOwn(ref, String(name));
     },
     $delete(name) {
-      return ark.delete(ref, String(name));
+      return activeArk(ref).delete(ref, String(name));
     },
     $keys() {
-      return ark.names(ref);
+      return activeArk(ref).names(ref);
     },
     $methods() {
-      return ark.methods(ref);
+      return activeArk(ref).methods(ref);
     },
     $statics() {
-      return ark.statics(ref);
+      return activeArk(ref).statics(ref);
     },
     $inspect(options) {
       return inspectObject(env, ref, options);
@@ -101,17 +116,16 @@ function wrapReference(ark, target) {
       return dumpValue(env, ref, options);
     },
     $invoke(name, ...args) {
-      return ark.call(ref, String(name), ...args);
+      return activeArk(ref).call(ref, String(name), ...args);
     },
     $call(...args) {
-      return ark.invoke(ref, undefined, ...args);
+      return activeArk(ref).invoke(ref, undefined, ...args);
     },
     $apply(receiver, args = []) {
-      return ark.invoke(ref, receiver, ...args);
+      return activeArk(ref).invoke(ref, receiver, ...args);
     },
     $new(...args) {
-      const created = ark.construct(ref, ...args);
-      return created instanceof ArkReference ? wrapReference(ark, created) : created;
+      return activeArk(ref).construct(ref, ...args);
     },
     get $super() {
       if (superProxy === null) {
@@ -120,7 +134,7 @@ function wrapReference(ark, target) {
             if (typeof prop !== 'string' || prop === 'then' || prop === 'toJSON') {
               return undefined;
             }
-            return (...args) => invokeSuper(env, ref, prop, args, state.activeScope || scope);
+            return (...args) => invokeSuper(env, ref, prop, args, state.activeScope);
           }
         });
       }
@@ -148,7 +162,7 @@ function wrapReference(ark, target) {
       return writeBytes(env, ref, data, offset);
     },
     $hook(name, replacement) {
-      return ark.hook(ref, name, replacement);
+      return activeArk(ref).hook(ref, name, replacement);
     },
     $retain() {
       ref.$retain();
@@ -157,33 +171,28 @@ function wrapReference(ark, target) {
     $release() {
       return ref.release();
     },
-    release() {
-      return ref.release();
-    },
     toString() {
-      return `[ArkTS ${facade.$className}]`;
+      return `[ArkTS ${meta.$className}]`;
     }
   };
 
-  if (typeof Symbol.asyncDispose === 'symbol') {
-    facade[Symbol.asyncDispose] = function () {
-      return ref.release();
-    };
-  }
-
-  const proxy = new Proxy(facade, {
-    get(obj, prop) {
-      if (typeof prop !== 'string' || prop === 'then' || prop === 'toJSON') {
-        if (prop === 'then' || prop === 'toJSON') return undefined;
-        const val = Reflect.get(obj, prop, obj);
-        return typeof val === 'function' ? val.bind(obj) : val;
+  const proxy = new Proxy(ref, {
+    get(targetRef, prop) {
+      if (prop === 'then' || prop === 'toJSON') return undefined;
+      if (typeof prop !== 'string') {
+        if (typeof Symbol.asyncDispose === 'symbol' && prop === Symbol.asyncDispose) {
+          return () => ref.release();
+        }
+        if (prop === Symbol.toStringTag) return 'ArkReference';
+        const val = Reflect.get(targetRef, prop, targetRef);
+        return typeof val === 'function' ? val.bind(targetRef) : val;
       }
-      if (prop === 'toString' || prop === 'release' ||
-          (prop.startsWith('$') && Object.prototype.hasOwnProperty.call(obj, prop))) {
-        const val = Reflect.get(obj, prop, obj);
-        return typeof val === 'function' ? val.bind(obj) : val;
+      if (prop === 'toString' ||
+          (prop.startsWith('$') && Object.prototype.hasOwnProperty.call(meta, prop))) {
+        const val = Reflect.get(meta, prop, meta);
+        return typeof val === 'function' ? val.bind(meta) : val;
       }
-      return (...args) => ark.call(ref, prop, ...args);
+      return (...args) => activeArk(ref).call(ref, prop, ...args);
     }
   });
 

@@ -19,6 +19,8 @@ module.exports = {
   resolvedEngineMethods: new Map(),
   resolvedVms: new Map(),
   activeScope: null,
+  activeArk: null,
+  wrapReference: null,
   perform: null,
   contextFactory: null
 };

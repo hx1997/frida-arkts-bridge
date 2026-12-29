@@ -4,7 +4,7 @@ const state = require('./state');
 const { bindings, utf8Length } = require('./native');
 const { check, out } = require('./errors');
 const { HandleScope } = require('./handles');
-const { argumentsArray, toValue, fromValue, ArkReference } = require('./values');
+const { argumentsArray, toValue, fromValue, unwrapHandle, ArkReference } = require('./values');
 const { functionLayout, snapshotWords, restoreWords } = require('./layout');
 const { cloneFunction, nativeMethod } = require('./clone');
 const { snapshot } = require('./memory');
@@ -163,7 +163,8 @@ function install(env, vm, receiver, name, replacement) {
         const receiver = newTarget.isNull() ? fromValue(callEnv, self, null) : undefined;
         const refs = [savedClone];
         if (savedTarget !== null) refs.push(savedTarget);
-        if (receiver instanceof ArkReference) refs.push(receiver);
+        const rawReceiver = unwrapHandle(receiver);
+        if (rawReceiver instanceof ArkReference) refs.push(rawReceiver);
         asyncCall = { clone: savedClone, newTarget: savedTarget, receiver, refs };
         calls.add(asyncCall);
         const finish = () => {
