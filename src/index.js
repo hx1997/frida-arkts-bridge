@@ -13,7 +13,8 @@
 //   });
 
 const state = require('./state');
-const { ArkReference } = require('./values');
+const { ArkReference, unwrapHandle } = require('./values');
+const { ArkCallback, ArkProxy } = require('./callbacks');
 const scheduler = require('./scheduler');
 const createScope = require('./scope');
 
@@ -40,8 +41,13 @@ function records(moduleName) {
 }
 
 function retain(value) {
-  if (value instanceof ArkReference) return value;
-  throw new TypeError('Ark.retain expects an ArkTS reference');
+  const unwrapped = unwrapHandle(value);
+  if (unwrapped instanceof ArkReference || unwrapped instanceof ArkCallback ||
+      unwrapped instanceof ArkProxy) {
+    unwrapped.$retain();
+    return value;
+  }
+  throw new TypeError('Ark.retain expects an ArkTS reference, callback, or proxy');
 }
 
 function traceMode(options) {
@@ -77,6 +83,8 @@ const Ark = {
   describe: scheduler.describe,
   retain,
   Reference: ArkReference,
+  Callback: ArkCallback,
+  Proxy: ArkProxy,
   runtime: 'arkts',
   modules,
   records
@@ -95,7 +103,7 @@ globalThis.Ark = Ark;
 // scope, so a callback parameter such as `ark` cannot be completed there.
 // Expose a template with the same members; the real scope is still the
 // parameter handed to Ark.perform, and calls through this one fail fast.
-const arkTemplate = createScope(null, null, 0);
+const arkTemplate = createScope(null, null, 0, null);
 for (const name of Object.keys(arkTemplate)) {
   if (typeof arkTemplate[name] === 'function') {
     arkTemplate[name] = function () {

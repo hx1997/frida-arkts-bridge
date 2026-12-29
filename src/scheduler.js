@@ -7,6 +7,7 @@ const { HandleScope } = require('./handles');
 const promises = require('./promise');
 const values = require('./values');
 const hooks = require('./hook');
+const callbacks = require('./callbacks');
 const enumerate = require('./enumerate');
 
 const VM_GETTER_NAMES = [
@@ -191,6 +192,7 @@ function startLoop(env) {
   state.dispatchCallback = dispatchCallback;
   state.envCleanupHook = new NativeCallback(function () {
     state.disposed = true;
+    callbacks.dispose(false);
     hooks.disposeCalls(false);
     promises.dispose(false);
     values.dispose(false);
@@ -407,6 +409,7 @@ function dispose() {
     }
     perform(() => {
       if (state.hooks.size !== 0) throw new Error('Restore hooks before disposing');
+      callbacks.dispose();
       hooks.disposeCalls();
       promises.dispose();
       values.dispose();
