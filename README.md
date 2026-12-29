@@ -115,38 +115,37 @@ Ark.perform((ark) => { /* ... */ });
 
 ```js
 Ark.perform(async (ark) => {
-  // 1. 先看运行时里有什么，不用猜 moduleInfo / path
+  // 1. 先看运行时里有什么，不用猜 path / moduleInfo
   console.log(ark.bundleName());      // 'com.example'
   console.log(ark.modules());         // ['entry']
   const records = ark.records('entry');
   console.log(records);               // ['entry/src/main/ets/pages/Model', ...]
 
-  // 2. 用发现到的 record 名加载模块命名空间（默认自动推断当前/对应 HAP 的 moduleInfo）
+  // 2. 加载模块并取导出（返回的对象引用默认已包装为 `$` 前缀 Proxy，可直接调方法）
   const Model = ark.load(
     records.find((name) => name.endsWith('/Model')));
-
-  // 3. 取导出（类/函数/对象）
   const Probe = ark.use(Model, 'Probe');
 
-  // 4. 构造与调用
-  const probe = ark.construct(Probe, 5);
-  console.log(ark.call(probe, 'add', 7)); // 12
+  // 3. 构造、直接调用方法与安全快照（也兼容显式 ark.construct / ark.call）
+  const probe = Probe.$new(5);
+  console.log(probe.add(7));          // 12
+  console.log(probe.$dump());         // 安全对象快照（不触发 getter）
 
-  // 5. 方法入口 hook：缓存引用也会被覆盖
-  const cached = ark.property(probe, 'add');
-  const hook = ark.hook(probe, 'add', (call) => {
+  // 4. 方法入口 hook：缓存引用也会被覆盖
+  const cached = probe.$get('add');
+  const hook = probe.$hook('add', (call) => {
     const original = call.callOriginal(call.args[0]);
     return original + 1000;
   });
   console.log(ark.invoke(cached, probe, 7)); // 1012
 
-  // 6. 恢复
+  // 5. 恢复（回调内临时句柄在 perform 结束后自动释放）
   await hook.restore();
 });
 ```
 
 系统 API 也可以通过模块标识加载。下面以 `@ohos.systemDateTime.getCurrentTime` 为例，
-枚举方法、取得函数引用并安装 hook。替换回调调用原实现并返回原来的 ArkTS Promise。
+枚举方法、直接调用并安装 hook；替换回调调用原实现并返回原来的 ArkTS Promise。
 
 ```js
 let systemDateTime;
@@ -154,27 +153,53 @@ let timeHook;
 
 Ark.perform((ark) => {
   systemDateTime = ark.retain(ark.load('@ohos.systemDateTime'));
-  console.log(ark.methods(systemDateTime)); // 包含 getCurrentTime
+  console.log(systemDateTime.$methods()); // 包含 getCurrentTime
 
-  const getCurrentTime = ark.property(systemDateTime, 'getCurrentTime');
-  console.log(ark.invoke(getCurrentTime, systemDateTime, false)); // Frida Promise
-  getCurrentTime.release();
-
-  timeHook = ark.hook(systemDateTime, 'getCurrentTime', (call) => {
+  timeHook = systemDateTime.$hook('getCurrentTime', (call) => {
     console.log('getCurrentTime args:', call.args);
     return call.callOriginal(...call.args);
   });
-  return ark.call(systemDateTime, 'getCurrentTime', false); // 触发 hook
+  return systemDateTime.getCurrentTime(false); // 触发 hook，自动转为 Frida Promise
 }).then((time) => {
   console.log(time); // Promise 兑现的时间值
   return timeHook.restore();
 })
-  .then(() => systemDateTime.release())
+  .then(() => systemDateTime.$release())
   .catch(console.error);
 ```
 
+需要向 ArkTS 传入回调函数或监听器对象时，使用 `ark.callback` 和 `ark.createProxy`
+（底层基于 `Proxy.revocable`，释放或脚本卸载后自动撤销，不会留下悬空 native 回调）：
+
+```js
+Ark.perform(async (ark) => {
+  // 1. ark.callback：把 Frida 函数传给 ArkTS（支持同步与 async 返回 Promise）
+  const mapper = ark.callback((x, i) => x * 10 + i);
+  console.log(ark.cast([1, 2, 3]).map(mapper)); // [10, 21, 32]
+
+  const onResult = ark.callback(async (n) => n * 2);
+  const PromiseCtor = ark.global().$get('Promise');
+  const value = await ark.cast(PromiseCtor.resolve(21)).$invoke('then', onResult);
+  console.log(value); // 42
+
+  // 2. ark.createProxy：构造鸭子类型监听器/接口代理对象传给系统或业务 API
+  const listener = ark.createProxy({
+    tag: 'frida-listener',
+    onEvent(code, msg) {
+      console.log('event:', code, msg);
+      return true;
+    }
+  });
+  // 若需跨 perform 持续接收回调，调用 ark.retain(listener) 保活，用完后 await listener.release()
+  console.log(ark.call(listener, 'onEvent', 200, 'ready')); // true
+});
+```
+
 `Ark.perform` 返回 Promise；回调在目标 ArkTS 线程上、在一个 handle scope 内执行，
-因此可以直接调用 napi 能力，不需要额外的加锁或调度。已经在 ArkTS 线程上时，
+因此可以直接调用 napi 能力，不需要额外的加锁或调度。返回的对象引用默认已包装为 `$` 前缀
+Proxy（`obj instanceof Ark.Reference` 仍为 `true`）：非 `$` 属性直接转发为 ArkTS 方法调用，
+`$` 前缀用于桥接元操作（如 `$get`、`$set`、`$dump`、`$new`、`$hook`、`$release`），需要裸
+`ArkReference` 时可调用 `ark.unwrap(obj)` 或 `obj.$unwrap()`。已经在 ArkTS 线程上时，
 可以用同步的 `Ark.performNow` 直接执行（见下方 API 表）。
 
 ## 如何填写 path 与 moduleInfo
@@ -247,13 +272,13 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | `ark.moduleName()` | 当前执行模块名（运行时 `JSNApi::GetModuleName`） |
 | `ark.modules()` | 运行时已加载的 HAP/HSP 模块名列表（另含当前模块） |
 | `ark.records([moduleName])` | 列出某模块（默认当前模块）的全部 record 名，结果可直接作为 `ark.load` 的 `path` |
-| `ark.property(object, name)` | 读属性（基本值直接返回，对象返回引用） |
-| `ark.cast(value)` | 把值包装成引用（已是引用时原样返回） |
+| `ark.property(object, name)` | 读属性（基本值直接返回，对象返回默认包装后的引用） |
+| `ark.cast(value)` | 把值包装成默认代理引用（已是包装引用时原样返回） |
 | `ark.retain(value)` | 从当前 `Ark.perform` 句柄作用域中保留引用/回调/代理，避免回调结束时被自动释放 |
-| `ark.wrap(value)` | 返回 `$` 前缀隔离的 Proxy 包装（`$get`/`$set`/`$inspect`/`$dump`/`$new`/`$super`/`$bytes`/`$hook`/`$retain`/`$release`，非 `$` 属性直接转发方法调用） |
+| `ark.wrap(value)` / `ark.unwrap(value)` | 确保值为 `$` 前缀隔离的 Proxy 包装 / 解包获取底层裸 `ArkReference`；所有桥接返回的对象引用默认已自动 wrap（`$get`/`$set`/`$inspect`/`$dump`/`$new`/`$super`/`$readBytes`/`$writeBytes`/`$hook`/`$retain`/`$release`/`$unwrap`/`$ref`，非 `$` 属性直接转发 ArkTS 方法调用） |
 | `ark.inspect(object, [options])` | 沿原型链安全枚举成员元数据（不触发 getter），支持 `ownOnly`/`offset`/`limit`/`maxStringBytes`/`maxDepth` |
 | `ark.dump(object, [options])` | 递归导出安全数据快照（不触发 getter，处理循环引用、BigInt、二进制预览、Date 与截断预算） |
-| `ark.bytes(object, [offset, length])` / `ark.writeBytes(object, data, [offset])` | 原地读写 ArkTS `ArrayBuffer`/`TypedArray`/`DataView` 字节 |
+| `ark.readBytes(object, [offset, length])` / `ark.writeBytes(object, data, [offset])` | 原地读写 ArkTS `ArrayBuffer`/`TypedArray`/`DataView` 字节 |
 | `ark.callback(fn, [name])` | 把 Frida 函数包装为基于 `Proxy.revocable` 的可撤销 ArkTS 回调（支持 async 返回 Promise） |
 | `ark.createProxy(spec)` | 构造带可撤销方法的 ArkTS 接口/监听器代理对象 |
 | `ark.backtrace([mode])` | `'raw'`（默认）返回运行时 `Error` 的原始栈文本与帧；`'symbols'` 用 libunwinder 展开当前线程并格式化，必要时追加异步栈 |

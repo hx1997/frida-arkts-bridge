@@ -103,37 +103,37 @@ Ark.perform((ark) => { /* ... */ });
 
 ```js
 Ark.perform(async (ark) => {
-  // 1. Look up moduleInfo and path at runtime
+  // 1. Look up path and moduleInfo at runtime
   console.log(ark.bundleName());      // 'com.example'
   console.log(ark.modules());         // ['entry']
   const records = ark.records('entry');
   console.log(records);               // ['entry/src/main/ets/pages/Model', ...]
 
-  // 2. Load the record namespace (moduleInfo is inferred automatically)
+  // 2. Load the record namespace and extract an export
+  //    Object handles are wrapped in a `$`-namespaced Proxy by default.
   const Model = ark.load(
     records.find((name) => name.endsWith('/Model')));
-
-  // 3. Get an exported class, function or object
   const Probe = ark.use(Model, 'Probe');
 
-  // 4. Construct an instance and call a method
-  const probe = ark.construct(Probe, 5);
-  console.log(ark.call(probe, 'add', 7)); // 12
+  // 3. Construct, call methods directly and inspect (explicit ark.construct/call still work)
+  const probe = Probe.$new(5);
+  console.log(probe.add(7));          // 12
+  console.log(probe.$dump());         // Safe snapshot without triggering getters
 
-  // 5. Hook the method entry, including calls through cached references
-  const cached = ark.property(probe, 'add');
-  const hook = ark.hook(probe, 'add', (call) => {
+  // 4. Hook the method entry, including calls through cached references
+  const cached = probe.$get('add');
+  const hook = probe.$hook('add', (call) => {
     const original = call.callOriginal(call.args[0]);
     return original + 1000;
   });
   console.log(ark.invoke(cached, probe, 7)); // 1012
 
-  // 6. Restore the original method
+  // 5. Restore the original method (unretained handles auto-release on perform exit)
   await hook.restore();
 });
 ```
 
-System APIs also have module identifiers. This example lists methods on `@ohos.systemDateTime`, gets a reference to `getCurrentTime` and hooks it. The replacement calls the original and returns its promise.
+System APIs also have module identifiers. This example lists methods on `@ohos.systemDateTime`, hooks `getCurrentTime` and invokes it directly. The replacement calls the original and returns its promise.
 
 ```js
 let systemDateTime;
@@ -141,26 +141,49 @@ let timeHook;
 
 Ark.perform((ark) => {
   systemDateTime = ark.retain(ark.load('@ohos.systemDateTime'));
-  console.log(ark.methods(systemDateTime)); // Includes getCurrentTime
+  console.log(systemDateTime.$methods()); // Includes getCurrentTime
 
-  const getCurrentTime = ark.property(systemDateTime, 'getCurrentTime');
-  console.log(ark.invoke(getCurrentTime, systemDateTime, false)); // Frida Promise
-  getCurrentTime.release();
-
-  timeHook = ark.hook(systemDateTime, 'getCurrentTime', (call) => {
+  timeHook = systemDateTime.$hook('getCurrentTime', (call) => {
     console.log('getCurrentTime args:', call.args);
     return call.callOriginal(...call.args);
   });
-  return ark.call(systemDateTime, 'getCurrentTime', false); // Trigger the hook
+  return systemDateTime.getCurrentTime(false); // Triggers hook, returns Frida Promise
 }).then((time) => {
   console.log(time); // Time returned by the promise
   return timeHook.restore();
 })
-  .then(() => systemDateTime.release())
+  .then(() => systemDateTime.$release())
   .catch(console.error);
 ```
 
-`Ark.perform` returns a promise. The callback runs in a handle scope on the ArkTS thread and can call N-API directly. If you are already on that thread, use `Ark.performNow` for synchronous work.
+To pass a Frida function or listener object into ArkTS, use `ark.callback` and `ark.createProxy`
+(backed by `Proxy.revocable` so handles are revoked cleanly on release or unload):
+
+```js
+Ark.perform(async (ark) => {
+  // 1. ark.callback: pass a sync or async Frida function into ArkTS
+  const mapper = ark.callback((x, i) => x * 10 + i);
+  console.log(ark.cast([1, 2, 3]).map(mapper)); // [10, 21, 32]
+
+  const onResult = ark.callback(async (n) => n * 2);
+  const PromiseCtor = ark.global().$get('Promise');
+  const value = await ark.cast(PromiseCtor.resolve(21)).$invoke('then', onResult);
+  console.log(value); // 42
+
+  // 2. ark.createProxy: build a duck-typing listener/interface object
+  const listener = ark.createProxy({
+    tag: 'frida-listener',
+    onEvent(code, msg) {
+      console.log('event:', code, msg);
+      return true;
+    }
+  });
+  // Call ark.retain(listener) if it must outlive Ark.perform, then await listener.release()
+  console.log(ark.call(listener, 'onEvent', 200, 'ready')); // true
+});
+```
+
+`Ark.perform` returns a promise. The callback runs in a handle scope on the ArkTS thread and can call N-API directly. Returned object references are wrapped in a `$`-namespaced Proxy by default (`obj instanceof Ark.Reference` remains `true`): non-`$` properties forward as ArkTS method calls, `$`-prefixed properties perform bridge operations (`$get`, `$set`, `$dump`, `$new`, `$hook`, `$release`), and `ark.unwrap(obj)` (or `obj.$unwrap()`) returns the raw `ArkReference`. If you are already on the ArkTS thread, use `Ark.performNow` for synchronous work.
 
 ## Choosing path and moduleInfo
 
@@ -216,13 +239,13 @@ The callback passed to `Ark.perform` receives the following methods on `ark`.
 | `ark.moduleName()` | Returns the current module name. |
 | `ark.modules()` | Lists loaded HAP/HSP modules and includes the current module. |
 | `ark.records([moduleName])` | Lists record names for a module. Defaults to the current module; results can be passed directly to `ark.load`. |
-| `ark.property(object, name)` | Reads a property. Returns primitive values directly and objects by reference. |
-| `ark.cast(value)` | Wraps a value in a reference. Existing references pass through unchanged. |
+| `ark.property(object, name)` | Reads a property. Returns primitive values directly and objects as wrapped references. |
+| `ark.cast(value)` | Wraps a value as a proxied reference. Existing wrapped references pass through unchanged. |
 | `ark.retain(value)` | Exempts a reference, callback or proxy from the current `Ark.perform` handle scope so it survives after the callback ends. |
-| `ark.wrap(value)` | Wraps a reference in a `$`-namespaced Proxy (`$get`, `$set`, `$inspect`, `$dump`, `$new`, `$super`, `$bytes`, `$hook`, `$retain`, `$release`; other properties forward as method calls). |
+| `ark.wrap(value)` / `ark.unwrap(value)` | Ensures a `$`-namespaced Proxy wrapper / unwraps to the underlying raw `ArkReference`. Bridge object references are wrapped by default (`$get`, `$set`, `$inspect`, `$dump`, `$new`, `$super`, `$readBytes`, `$writeBytes`, `$hook`, `$retain`, `$release`, `$unwrap`, `$ref`; other properties forward as ArkTS method calls). |
 | `ark.inspect(object, [options])` | Walks the prototype chain via property descriptors without invoking getters. |
 | `ark.dump(object, [options])` | Produces a bounded recursive snapshot handling cycles, BigInt, binary previews, Date and accessors. |
-| `ark.bytes(object, [offset, length])` / `ark.writeBytes(object, data, [offset])` | Reads or mutates bytes of an ArkTS `ArrayBuffer`, `TypedArray` or `DataView` in place. |
+| `ark.readBytes(object, [offset, length])` / `ark.writeBytes(object, data, [offset])` | Reads or mutates bytes of an ArkTS `ArrayBuffer`, `TypedArray` or `DataView` in place. |
 | `ark.callback(fn, [name])` | Wraps a Frida function in a `Proxy.revocable`-backed ArkTS callback (supports async functions returning Promises). |
 | `ark.createProxy(spec)` | Creates an ArkTS duck-typing listener/interface object with revocable methods. |
 | `ark.backtrace([mode])` | Returns stack text and parsed frames. The `symbols` mode can include asynchronous frames. |
