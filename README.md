@@ -17,7 +17,7 @@
 - 读写属性、构造对象、调用实例/静态方法
 - 在 Frida 与 ArkTS 之间双向转换基本值、BigInt、二进制视图、Date/RegExp 和 Promise
 - 通过纯 NAPI 安全内省对象结构与快照（`inspect` / `dump`，不触发 getter）
-- 提供可撤销回调与接口代理（`callback` / `createProxy`）、自动句柄作用域与 `$` 前缀 Proxy 包装
+- 提供可撤销回调与接口代理（`callback` / `createProxy`）、活体实例枚举（`choose`）、自动句柄作用域与 `$` 前缀 Proxy 包装
 - hook ArkTS 方法和构造函数，调用原实现并恢复
 - 对 AOT 编译的方法做方法级 deopt，把入口交还解释器
 
@@ -34,6 +34,7 @@ src/
   handles.js    Ark.perform 自动句柄作用域跟踪
   values.js     值转换（基本值/BigInt/二进制/Date/RegExp）与 ArkReference
   callbacks.js  可撤销回调（ark.callback）与接口代理（ark.createProxy）
+  choose.js     基于官方 RawHeapDump 的活体实例枚举（ark.choose）
   inspect.js    纯 NAPI 安全对象内省（inspect）与数据快照（dump）
   wrap.js       `$` 前缀隔离的 ArkTS 对象 Proxy 包装
   layout.js     JSFunction 布局探测、快照/移植
@@ -192,6 +193,26 @@ Ark.perform(async (ark) => {
   });
   // 若需跨 perform 持续接收回调，调用 ark.retain(listener) 保活，用完后 await listener.release()
   console.log(ark.call(listener, 'onEvent', 200, 'ready')); // true
+
+  // 3. ark.choose：按类名或模块导出枚举堆上活体实例（对齐 Java.choose 风格）
+  // 写法一：按类名匹配（可找到内置类、未导出内部类和 @Component struct）
+  ark.choose('Index', {
+    onMatch(instance) {
+      console.log(instance.$className, instance.$dump());
+      // 返回 'stop' 可提前终止枚举
+    },
+    onComplete() {
+      console.log('choose done');
+    }
+  });
+
+  // 写法二：按模块路径 + 导出名精确定位（避免不同模块同名类冲突）
+  ark.choose('entry/src/main/ets/pages/Model', 'Probe', {
+    includeSubclasses: true,
+    onMatch(instance) {
+      console.log(instance.add(1));
+    }
+  });
 });
 ```
 
@@ -281,6 +302,7 @@ ability 这类记录有时以 HAP 内布局命名，可以两种形式都试：
 | `ark.readBytes(object, [offset, length])` / `ark.writeBytes(object, data, [offset])` | 原地读写 ArkTS `ArrayBuffer`/`TypedArray`/`DataView` 字节 |
 | `ark.callback(fn, [name])` | 把 Frida 函数包装为基于 `Proxy.revocable` 的可撤销 ArkTS 回调（支持 async 返回 Promise） |
 | `ark.createProxy(spec)` | 构造带可撤销方法的 ArkTS 接口/监听器代理对象 |
+| `ark.choose(className, callbacks)` / `ark.choose(path, name, callbacks)` | 枚举堆上可达的活体实例（底层通过官方 `DFXJSNApi::DumpHeapSnapshot` 同步二进制模式 + `ArkValueToNapiValue` 转正）。单字符串按原型链 `constructor.name` 匹配（可枚举未导出类与 `@Component`），双字符串按 `ark.use(path, name)` 精确 `instanceof` 匹配；接收 `{ onMatch(instance), onComplete(), includeSubclasses, limit, gc, moduleInfo }`，`onMatch` 返回 `'stop'` 可提前结束 |
 | `ark.backtrace([mode])` | `'raw'`（默认）返回运行时 `Error` 的原始栈文本与帧；`'symbols'` 用 libunwinder 展开当前线程并格式化，必要时追加异步栈 |
 | `ark.names(object)` | 枚举属性名（模块命名空间也能枚举） |
 | `ark.methods(object)` | 枚举实例方法（沿原型链） |

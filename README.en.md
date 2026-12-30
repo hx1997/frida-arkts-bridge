@@ -14,7 +14,7 @@ frida-arkts-bridge is a pure JavaScript bridge between [Frida](https://frida.re)
 - Read and write properties, construct objects and call instance or static methods
 - Convert primitives, BigInt, binary buffers/views, Date/RegExp and promises in both directions
 - Inspect object metadata and dump recursive snapshots safely via N-API without invoking getters
-- Create revocable ArkTS callbacks and listener proxies, with automatic handle scoping and `$`-prefixed object wrappers
+- Create revocable ArkTS callbacks and listener proxies, enumerate live heap instances (`choose`), with automatic handle scoping and `$`-prefixed object wrappers
 - Hook ArkTS methods and constructors, call the original implementation and restore it
 - Deoptimize individual AOT-compiled methods so the interpreter handles subsequent calls
 
@@ -31,6 +31,7 @@ src/
   handles.js          Automatic HandleScope tracking for Ark.perform
   values.js           Value conversion (primitives/BigInt/binary/Date/RegExp) and ArkReference
   callbacks.js        Revocable callbacks (ark.callback) and listener proxies (ark.createProxy)
+  choose.js           Live heap instance enumeration via RawHeapDump (ark.choose)
   inspect.js          Safe N-API object inspection (inspect) and recursive snapshots (dump)
   wrap.js             `$`-prefixed Proxy wrapper for ArkTS references
   layout.js           JSFunction layout detection and snapshots
@@ -180,6 +181,26 @@ Ark.perform(async (ark) => {
   });
   // Call ark.retain(listener) if it must outlive Ark.perform, then await listener.release()
   console.log(ark.call(listener, 'onEvent', 200, 'ready')); // true
+
+  // 3. ark.choose: enumerate live heap instances (Java.choose style)
+  // Form 1: match by class name (also finds built-ins, unexported classes and @Component structs)
+  ark.choose('Index', {
+    onMatch(instance) {
+      console.log(instance.$className, instance.$dump());
+      // Return 'stop' to stop enumerating early
+    },
+    onComplete() {
+      console.log('choose done');
+    }
+  });
+
+  // Form 2: match a specific module export via instanceof (avoids class name collisions)
+  ark.choose('entry/src/main/ets/pages/Model', 'Probe', {
+    includeSubclasses: true,
+    onMatch(instance) {
+      console.log(instance.add(1));
+    }
+  });
 });
 ```
 
@@ -248,6 +269,7 @@ The callback passed to `Ark.perform` receives the following methods on `ark`.
 | `ark.readBytes(object, [offset, length])` / `ark.writeBytes(object, data, [offset])` | Reads or mutates bytes of an ArkTS `ArrayBuffer`, `TypedArray` or `DataView` in place. |
 | `ark.callback(fn, [name])` | Wraps a Frida function in a `Proxy.revocable`-backed ArkTS callback (supports async functions returning Promises). |
 | `ark.createProxy(spec)` | Creates an ArkTS duck-typing listener/interface object with revocable methods. |
+| `ark.choose(className, callbacks)` / `ark.choose(path, name, callbacks)` | Enumerates live reachable heap instances via `DFXJSNApi::DumpHeapSnapshot` (binary rawheap) and `ArkValueToNapiValue`. Single string matches prototype-chain `constructor.name` (works for unexported classes and `@Component` structs); `(path, name)` resolves the exported constructor for exact `instanceof` matching. Takes `{ onMatch(instance), onComplete(), includeSubclasses, limit, gc, moduleInfo }`; returning `'stop'` from `onMatch` ends enumeration early. |
 | `ark.backtrace([mode])` | Returns stack text and parsed frames. The `symbols` mode can include asynchronous frames. |
 | `ark.names(object)` | Lists property names on an object or namespace. |
 | `ark.methods(object)` | Lists instance methods along the prototype chain. |
