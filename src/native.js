@@ -151,7 +151,18 @@ const bindings = {
   removeEnvCleanupHook: n('napi_remove_env_cleanup_hook', 'int',
     ['pointer', 'pointer', 'pointer']),
   addEnvCleanupHook: n('napi_add_env_cleanup_hook', 'int',
-    ['pointer', 'pointer', 'pointer'])
+    ['pointer', 'pointer', 'pointer']),
+  setRawHeapCropLevel: tryApi(ark,
+    '_ZN5panda9DFXJSNApi21SetJsRawHeapCropLevelENS_10ecmascript20RawHeapDumpCropLevelE',
+    'void', ['int']),
+  dumpHeapSnapshotToPath: tryApi(ark,
+    '_ZN5panda9DFXJSNApi16DumpHeapSnapshotEPKNS_10ecmascript6EcmaVMERKNSt3__h12basic_stringIcNS5_11char_traitsIcEENS5_9allocatorIcEEEERKNS1_18DumpSnapShotOptionERKNS5_8functionIFvhEEE',
+    'void', ['pointer', 'pointer', 'pointer', 'pointer']),
+  hasHandleNodeIdMap: ark.findExportByName(
+    '_ZN5panda9DFXJSNApi18GetHandleNodeIdMapEPKNS_10ecmascript6EcmaVME') !== null,
+  arkValueToNapiValue: tryApi(napi,
+    '_ZN15ArkNativeEngine19ArkValueToNapiValueEP10napi_env__N5panda5LocalINS2_10JSValueRefEEE',
+    'pointer', ['pointer', 'pointer'])
 };
 
 function exceptionMessage(env) {

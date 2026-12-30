@@ -20,6 +20,7 @@ const hooks = require('./hook');
 const enumerate = require('./enumerate');
 const backtrace = require('./backtrace');
 const callbacks = require('./callbacks');
+const { chooseByClassName, chooseByConstructor } = require('./choose');
 const { inspectObject, dumpValue } = require('./inspect');
 const { wrapReference } = require('./wrap');
 
@@ -292,6 +293,28 @@ function context(env, vm, threadId, handleScope = null) {
 
     createProxy(spec) {
       return callbacks.createProxy(env, spec, state.activeScope || handleScope);
+    },
+
+    choose(first, second, third) {
+      if (typeof first !== 'string' || first.length === 0) {
+        throw new TypeError('ark.choose expects a class name or (path, name) strings');
+      }
+      if (typeof second === 'string') {
+        if (second.length === 0) {
+          throw new TypeError('ark.choose export name must be a non-empty string');
+        }
+        const callbacks = third;
+        if (callbacks === null || callbacks === undefined ||
+            typeof callbacks !== 'object' || typeof callbacks.onMatch !== 'function') {
+          throw new TypeError('ark.choose expects a callbacks object with onMatch');
+        }
+        const namespace = load(first, callbacks.moduleInfo);
+        const ctorVal = property(namespace, second);
+        return chooseByConstructor(env, vm, ctorVal, callbacks,
+          state.activeScope || handleScope);
+      }
+      return chooseByClassName(env, vm, first, second,
+        state.activeScope || handleScope);
     },
 
     names(object) {
